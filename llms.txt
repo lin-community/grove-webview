@@ -1,0 +1,115 @@
+# grove-webview 0.2.0 — AI Quick Reference (llms.txt)
+
+> Thin cross-platform native WebView FFI plugin for `grove.desktop` (WebView2 / WKWebView / WebKit2GTK) built on `dynload`.
+
+- Package: `lin-community/grove-webview` `0.2.0` (`lin >=0.20.0`, validated on `0.20.2`); `entry = "src"`.
+- **NOT pure Lin (FFI)**: imports `dynload`, `core.ffi`, `std.ffi`, `std.alloc`, and uses `unsafe`.
+- `lin.toml` dependency (note underscore alias):
+  ```toml
+  [dependencies]
+  "lin-community/grove" = ">=0.3.3"
+  grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.2.0" }
+  ```
+- Errors: `grove.err.GroveError`. Thread lock adapts to `BuildTarget.HAS_THREADS`. Note `grove.desktop.DesktopApp.RunWith` is gated `HAS_NET && HAS_THREADS`.
+
+## Platform Backends & Dynamic Libraries
+Candidate resolution order: `cfg.explicitLibraryPath` -> env `GROVE_WEBVIEW_LIB` -> OS defaults.
+- **Windows** (`WebView2`): `WebView2Loader.dll` (+ `user32.dll`, `kernel32.dll`, `ole32.dll`).
+- **macOS** (`WKWebView`): `/usr/lib/libobjc.A.dylib`, `libobjc.A.dylib` (+ `AppKit.framework`, `WebKit.framework`, optional `libSystem.B.dylib` for GCD).
+- **Linux** (`WebKit2GTK`): `libwebkit2gtk-4.1.so.0`, `libwebkit2gtk-4.0.so.0` (+ `libgtk-3.so.0`, optional `libglib-2.0.so.0`, `libgobject-2.0.so.0`).
+- **Non-Windows / non-Unix** (wasm32/js/bare): stub reports `available: false`, `backend: "unsupported"`, returns `GroveErrorKind.Unsupported`.
+- Pair dialogs/tray with `lin-community/dialogs` (`>=0.1.1`) gated by `grove.desktop.Capability.Dialogs`.
+
+## Public API
+
+### `src/types.lin`
+- Constants: `VERSION = "0.2.0"`, `ENV_WEBVIEW_LIB = "GROVE_WEBVIEW_LIB"`, `MAX_URL_BYTES = 8192`, `MAX_TITLE_BYTES = 1024`, `MAX_USER_AGENT_BYTES = 2048`, `DEFAULT_MAX_SCRIPT_BYTES = 16777216`.
+- `struct WebViewConfig { explicitLibraryPath: String = ""; allowHttpsRemote: Bool = false; allowDevTools: Bool = false; userAgent: String = "" }`
+- `struct RuntimeStatus { available: Bool; backend: String; libraryPath: String; detail: String }`
+- `struct WindowInitArgs { url; title; width; height; minWidth; minHeight; resizable; allowDevTools; userAgent }`
+- Helpers:
+  - `BackendNameForOs(osName: String) -> String`
+  - `DefaultLibraryCandidatesForOs(osName: String) -> List[String]`
+  - `ResolveWebViewCandidates(cfg: WebViewConfig) -> List[String]`, `ResolveWebViewCandidatesForOs(explicitPath, osName)`
+  - `ContainsNulByte(s: String) -> Bool`
+  - `ValidateCStringField(fieldName, value, maxBytes, rejectControls) -> Unit ! err.GroveError`
+  - `ValidateLaunchUrl(url: String, allowHttpsRemote: Bool) -> Unit ! err.GroveError`
+  - `EscapeJsEvalPayload(script: String) -> String ! err.GroveError`
+  - `BuildWindowInitArgs(url: String, opts: desktop.WindowOptions, cfg: WebViewConfig) -> WindowInitArgs ! err.GroveError`
+  - `MapDynError(op: String, e: dynload.DynError) -> err.GroveError`
+
+### `src/driver.lin`
+- `ProbeRuntime() -> RuntimeStatus`, `ProbeRuntimeWith(cfg: WebViewConfig) -> RuntimeStatus`
+- `NativeDriver() -> NativeWebViewDriver ! err.GroveError`, `NativeDriverWith(cfg: WebViewConfig) -> NativeWebViewDriver ! err.GroveError`
+- `NativeWebViewDriver` implements `grove.desktop.WebViewDriver`:
+  - `.Open(self, url: String, opts: desktop.WindowOptions) -> Unit ! err.GroveError`
+  - `.EvalJs(self, script: String) -> Unit ! err.GroveError`
+  - `.Close(self)` (idempotent, coroutine-safe)
+  - Inspectors: `.IsOpen() -> Bool`, `.Backend() -> String`, `.LibraryPath() -> String`, `.AllowHttpsRemote() -> Bool`.
+
+### `src/lifecycle.lin` & `src/backend_windows_com.lin`
+- `ComCleanupPlan` (`.Empty()`, `.DrainActions()`), `BackendLifecycleState` (`.New()`, `.MarkOpen`, `.RecordEval`, `.BeginClose`), `EncodeUtf16LeInto(s, out)`, `AllocUtf16LeCString(s) -> ?*U16`.
+- Platform-independent C-ABI COM primitives: `ComGuid`, `ComHandlerVtbl`, `ComHandlerObject`, `COM_S_OK`, `COM_E_*`, `WV2_*_SLOT`, `GuidIUnknown`/`GuidEnvCompletedHandler`/`GuidControllerCompletedHandler`, `ComSucceeded`, `ComGuidEqual`, `ComGetVtblSlot`, `ComSafeAddRef`, `ComSafeRelease`, `ComHandlerQueryInterface`/`AddRef`/`Release`/`Invoke`, `GetComHandlerVtbl`, `AllocComHandler`, `ComHandlerTakeOutPtr`.
+
+## Security & Gotcha Rules
+- **`allowHttpsRemote: false` (default)**: `ValidateLaunchUrl` permits **ONLY** `http://127.0.0.1:<port>/...`, `http://localhost:<port>/...`, or `http://[::1]:<port>/...` with **explicit port `1..65535` and no leading zeros** (`:0`, `:080` rejected). Rejects empty, `>8192` B, bytes `<=0x20`/`0x7F`, `@`/`%`/`\` in authority, and `file://`/`javascript:`/`data:`/`vbscript:`/non-loopback `http://`.
+- **`allowHttpsRemote: true`**: additionally allows `https://` with valid hostname or bracketed IPv6 literal and optional valid port.
+- **Field validation**: `title` (`<=1024` B, no NUL), `userAgent` (`<=2048` B, no NUL or ASCII control bytes), `explicitLibraryPath` (`<=8192` B, no NUL), `width/height > 0`, `minWidth/minHeight >= 0`.
+- **`EvalJs` nuance**: validates via `EscapeJsEvalPayload(script)` first (rejects NUL and `> DEFAULT_MAX_SCRIPT_BYTES`, escapes quotes/newlines/`</`/U+2028/U+2029/controls). Headless test hook stores escaped output; **native backends pass the original `script`** so JS syntax executes cleanly.
+- **No native CSP / navigation-intercept hook**: `grove-webview` validates the initial launch URL only; CSP headers are applied by `grove.desktop`'s loopback `grove.web` server via `SecurityHeadersMiddleware()`.
+- **Per-OS parity caveats**:
+  - **macOS (`WKWebView`)**: applies `userAgent`, `minSize`, GCD main-thread dispatch; does **not** apply `allowDevTools`.
+  - **Linux (`WebKit2GTK`)**: uses `gtk_init_check` (fails cleanly without `DISPLAY`), applies both `allowDevTools` and `userAgent`.
+  - **Windows (`WebView2`)**: applies `allowDevTools` and `WM_SIZE` resize bounds; does **not** apply `userAgent`.
+  - **`explicitLibraryPath` caveat**: macOS/Linux load via a temporary local registry when `explicitLibraryPath` is set, while `EvalJs`/`Close` read the global registry.
+- **`Open()` is non-blocking**: returns immediately after showing the window (does not call `gtk_main()` or `NSApplication.run()`).
+- **Close safety**: `Close()` is idempotent; concurrent `Close()` during in-flight `Open()` immediately tears down handles and returns `.InvalidInput`.
+
+## Quick Recipes
+
+### 1. Launch with `grove.desktop` (`RunWith`)
+```lin
+import grove.desktop
+import grove_webview
+
+pub fun Main() {
+	let status = grove_webview.ProbeRuntime()
+	if !status.available {
+		Println("WebView unavailable: " + status.detail)
+		return
+	}
+	let driver = match grove_webview.NativeDriverWith(grove_webview.WebViewConfig{
+		allowHttpsRemote: false
+		allowDevTools: false
+		userAgent: "MyGroveApp/0.1"
+	}) {
+		.Ok(d) => d
+		.Err(e) => {
+			Println("driver error: " + e.ToString())
+			return
+		}
+	}
+	let app = match desktop.DesktopApp.New(desktop.WindowOptions{ title: "My Grove App" }) {
+		.Ok(a) => a
+		.Err(e) => {
+			Println("app error: " + e.ToString())
+			return
+		}
+	}
+	match app.RunWith(driver) {
+		.Ok(_) => Println("launched on backend: " + status.backend)
+		.Err(e) => Println("run error: " + e.ToString())
+	}
+}
+```
+
+### 2. Headless URL & JS Payload Boundary Check
+```lin
+import grove.err
+import grove_webview
+
+fun CheckBoundary(url: String, script: String) -> String ! err.GroveError {
+	try grove_webview.ValidateLaunchUrl(url, false)
+	grove_webview.EscapeJsEvalPayload(script)
+}
+```
