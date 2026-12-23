@@ -1,0 +1,33 @@
+//! Unsupported-target stub backend (e.g. wasm32 / js / bare).
+
+@file:When(BuildTarget.OS != .Windows && !BuildTarget.IS_UNIX)
+
+import core.ffi
+import grove.err
+
+fun PlatformProbeRuntime(cfg: WebViewConfig) -> RuntimeStatus {
+	_ = cfg
+	RuntimeStatus{
+		available: false
+		backend: "unsupported"
+		libraryPath: ""
+		detail: "native WebView backend is unsupported on this target"
+	}
+}
+
+fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHandles ! err.GroveError {
+	_ = args
+	_ = cfg
+	.Err(err.GroveError.New(.Unsupported, "webview.open", "native WebView backend is unsupported on this target"))
+}
+
+fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveError {
+	_ = webView
+	_ = script
+	.Err(err.GroveError.New(.Unsupported, "webview.eval_js", "native WebView backend is unsupported on this target"))
+}
+
+fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
+	_ = window
+	_ = webView
+}

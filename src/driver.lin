@@ -1,0 +1,258 @@
+//! Public probing API and `NativeWebViewDriver` implementation of `grove.desktop.WebViewDriver`.
+
+import core.ffi
+import grove.desktop
+import grove.err
+
+struct NativeDriverState {
+	cfg: WebViewConfig
+	backend: String
+	libraryPath: String
+	open: Bool
+	closed: Bool
+	windowHandle: ?*ffi.CVoid
+	webViewHandle: ?*ffi.CVoid
+	hookEnabled: Bool
+	hookOpenCalls: I64
+	hookEvalCalls: I64
+	hookCloseCalls: I64
+	hookLastUrl: String
+	hookLastEscapedScript: String
+}
+
+/// Native OS WebView driver implementing `grove.desktop.WebViewDriver`.
+///
+/// Uses heap-boxed lifecycle state paired with a sibling `Channel[Bool](1)` lock for
+/// coroutine-safe, idempotent `Open`, `EvalJs`, `Close`, and `IsOpen`.
+pub struct NativeWebViewDriver {
+	state: ^NativeDriverState
+	lock: DriverLock
+}
+
+/// Probes the host OS for a usable native WebView runtime using default configuration.
+///
+/// Never opens an OS window and never panics when a runtime is unavailable.
+pub fun ProbeRuntime() -> RuntimeStatus {
+	ProbeRuntimeWith(WebViewConfig{})
+}
+
+/// Probes the host OS for a usable native WebView runtime using `cfg`.
+///
+/// Rejects invalid `explicitLibraryPath` / `userAgent` containing NUL bytes by reporting
+/// `available: false` with a diagnostic detail (never panics).
+pub fun ProbeRuntimeWith(cfg: WebViewConfig) -> RuntimeStatus {
+	if ContainsNulByte(cfg.explicitLibraryPath) {
+		return RuntimeStatus{
+			available: false
+			backend: "unsupported"
+			libraryPath: ""
+			detail: "explicitLibraryPath must not contain NUL bytes"
+		}
+	}
+	match ValidateCStringField("userAgent", cfg.userAgent, MAX_USER_AGENT_BYTES, true) {
+		.Ok(_) => {}
+		.Err(e) => return RuntimeStatus{
+			available: false
+			backend: "unsupported"
+			libraryPath: ""
+			detail: e.ToString()
+		}
+	}
+	PlatformProbeRuntime(cfg)
+}
+
+/// Creates a `NativeWebViewDriver` using default configuration.
+///
+/// Returns `GroveErrorKind.Unsupported` when no native WebView runtime is available.
+pub fun NativeDriver() -> NativeWebViewDriver ! err.GroveError {
+	NativeDriverWith(WebViewConfig{})
+}
+
+/// Creates a `NativeWebViewDriver` using `cfg`.
+///
+/// Probes runtime library availability (without opening a window) and returns
+/// `GroveErrorKind.Unsupported` when unavailable.
+pub fun NativeDriverWith(cfg: WebViewConfig) -> NativeWebViewDriver ! err.GroveError {
+	try ValidateCStringField("explicitLibraryPath", cfg.explicitLibraryPath, MAX_URL_BYTES, false)
+	try ValidateCStringField("userAgent", cfg.userAgent, MAX_USER_AGENT_BYTES, true)
+	let status = PlatformProbeRuntime(cfg)
+	if !status.available {
+		return .Err(err.GroveError.New(.Unsupported, "webview.native_driver", status.detail))
+	}
+	.Ok(NativeWebViewDriver{
+		state: box NativeDriverState{
+			cfg: cfg
+			backend: status.backend
+			libraryPath: status.libraryPath
+			open: false
+			closed: false
+			windowHandle: .None
+			webViewHandle: .None
+			hookEnabled: false
+			hookOpenCalls: 0
+			hookEvalCalls: 0
+			hookCloseCalls: 0
+			hookLastUrl: ""
+			hookLastEscapedScript: ""
+		}
+		lock: DriverLock.New()
+	})
+}
+
+/// Internal constructor used exclusively by headless unit tests to verify security gates,
+/// state transitions, and idempotent `Close` without opening any OS window.
+fun NewHeadlessTestDriver(cfg: WebViewConfig) -> NativeWebViewDriver {
+	NativeWebViewDriver{
+		state: box NativeDriverState{
+			cfg: cfg
+			backend: "headless-test"
+			libraryPath: ""
+			open: false
+			closed: false
+			windowHandle: .None
+			webViewHandle: .None
+			hookEnabled: true
+			hookOpenCalls: 0
+			hookEvalCalls: 0
+			hookCloseCalls: 0
+			hookLastUrl: ""
+			hookLastEscapedScript: ""
+		}
+		lock: DriverLock.New()
+	}
+}
+
+def NativeWebViewDriver {
+	/// Returns `true` if the driver currently has an open window and has not been closed.
+	pub fun IsOpen(self) -> Bool {
+		self.lock.Lock()
+		let isOpen = (*self.state).open && !(*self.state).closed
+		self.lock.Unlock()
+		isOpen
+	}
+
+	/// Returns the selected native backend identifier (e.g. `"webview2"`, `"wkwebview"`, `"webkit2gtk"`).
+	pub fun Backend(self) -> String {
+		self.lock.Lock()
+		let backend = (*self.state).backend
+		self.lock.Unlock()
+		backend
+	}
+
+	/// Returns the resolved native runtime library path.
+	pub fun LibraryPath(self) -> String {
+		self.lock.Lock()
+		let path = (*self.state).libraryPath
+		self.lock.Unlock()
+		path
+	}
+
+	/// Returns whether `https://` remote URLs are permitted by this driver's config.
+	pub fun AllowHttpsRemote(self) -> Bool {
+		self.lock.Lock()
+		let allow = (*self.state).cfg.allowHttpsRemote
+		self.lock.Unlock()
+		allow
+	}
+}
+
+def NativeWebViewDriver: desktop.WebViewDriver {
+	/// Validates `url`, `opts`, and `cfg` before touching any native API, then opens the window.
+	pub fun Open(self, url: String, opts: desktop.WindowOptions) -> Unit ! err.GroveError {
+		self.lock.Lock()
+		let cfg = (*self.state).cfg
+		let alreadyClosed = (*self.state).closed
+		let alreadyOpen = (*self.state).open
+		let hookEnabled = (*self.state).hookEnabled
+		self.lock.Unlock()
+
+		// Validate security invariants before any state transition or native call.
+		let initArgs = try BuildWindowInitArgs(url, opts, cfg)
+		if alreadyClosed {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.open", "driver is already closed"))
+		}
+		if alreadyOpen {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.open", "driver window is already open"))
+		}
+
+		if hookEnabled {
+			self.lock.Lock()
+			if (*self.state).closed {
+				self.lock.Unlock()
+				return .Err(err.GroveError.New(.InvalidInput, "webview.open", "driver is already closed"))
+			}
+			if (*self.state).open {
+				self.lock.Unlock()
+				return .Err(err.GroveError.New(.InvalidInput, "webview.open", "driver window is already open"))
+			}
+			(*self.state).open = true
+			(*self.state).hookOpenCalls = (*self.state).hookOpenCalls + 1
+			(*self.state).hookLastUrl = initArgs.url
+			self.lock.Unlock()
+			return .Ok(.())
+		}
+
+		let handles = try PlatformOpenWindow(initArgs, cfg)
+		self.lock.Lock()
+		if (*self.state).closed {
+			self.lock.Unlock()
+			PlatformCloseWindow(handles.window, handles.webView)
+			return .Err(err.GroveError.New(.InvalidInput, "webview.open", "driver was closed while opening"))
+		}
+		(*self.state).open = true
+		(*self.state).windowHandle = handles.window
+		(*self.state).webViewHandle = handles.webView
+		self.lock.Unlock()
+		.Ok(.())
+	}
+
+	/// Validates and escapes `script`, then evaluates it in the open WebView instance.
+	pub fun EvalJs(self, script: String) -> Unit ! err.GroveError {
+		let escaped = try EscapeJsEvalPayload(script)
+		self.lock.Lock()
+		let isOpen = (*self.state).open && !(*self.state).closed
+		let hookEnabled = (*self.state).hookEnabled
+		let webView = (*self.state).webViewHandle
+		if hookEnabled && isOpen {
+			(*self.state).hookEvalCalls = (*self.state).hookEvalCalls + 1
+			(*self.state).hookLastEscapedScript = escaped
+			self.lock.Unlock()
+			return .Ok(.())
+		}
+		self.lock.Unlock()
+		if !isOpen {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.eval_js", "driver window is not open"))
+		}
+		PlatformEvalJs(webView, script)
+	}
+
+	/// Idempotently closes the WebView window and marks this driver closed. Safe across coroutines.
+	pub fun Close(self) {
+		var winToClose: ?*ffi.CVoid = .None
+		var viewToClose: ?*ffi.CVoid = .None
+		var hookClose = false
+		self.lock.Lock()
+		if !(*self.state).closed {
+			(*self.state).closed = true
+			(*self.state).open = false
+			winToClose = (*self.state).windowHandle
+			viewToClose = (*self.state).webViewHandle
+			(*self.state).windowHandle = .None
+			(*self.state).webViewHandle = .None
+			if (*self.state).hookEnabled {
+				(*self.state).hookCloseCalls = (*self.state).hookCloseCalls + 1
+				hookClose = true
+			}
+		}
+		self.lock.Unlock()
+		if hookClose { return }
+		if winToClose != .None || viewToClose != .None {
+			PlatformCloseWindow(winToClose, viewToClose)
+		}
+	}
+}
+
+struct PlatformHandles {
+	window: ?*ffi.CVoid
+	webView: ?*ffi.CVoid
+}

@@ -1,0 +1,242 @@
+//! Linux WebKit2GTK + GTK3 dynamic loader backend (`libwebkit2gtk-4.1.so.0` -> `4.0.so.0`).
+
+@file:When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS && BuildTarget.IS_UNIX)
+
+import core.ffi
+import dynload
+import grove.err
+
+struct WebKitGtkApi {
+	path: String
+	gtkInitCheck: dynload.DynSymbol
+	gtkWindowNew: dynload.DynSymbol
+	gtkWindowSetTitle: dynload.DynSymbol
+	gtkWindowSetDefaultSize: dynload.DynSymbol
+	gtkWindowSetResizable: dynload.DynSymbol
+	gtkContainerAdd: dynload.DynSymbol
+	gtkWidgetShowAll: dynload.DynSymbol
+	gtkWidgetDestroy: dynload.DynSymbol
+	webkitWebViewNew: dynload.DynSymbol
+	webkitWebViewLoadUri: dynload.DynSymbol
+	webkitWebViewRunJs: dynload.DynSymbol
+	webkitWebViewGetSettings: ?dynload.DynSymbol
+	webkitSettingsSetDevExtras: ?dynload.DynSymbol
+	webkitSettingsSetUserAgent: ?dynload.DynSymbol
+}
+
+let gLinuxRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
+let gLinuxRegSlot: Channel[dynload.SafeRegistry[WebKitGtkApi]] = Channel[dynload.SafeRegistry[WebKitGtkApi]].New(1)
+
+fun GetLinuxRegistry() -> dynload.SafeRegistry[WebKitGtkApi] {
+	gLinuxRegLock.With(() => {
+		match gLinuxRegSlot.TryRecv() {
+			.Ok(reg) => {
+				_ = gLinuxRegSlot.TrySend(reg)
+				reg
+			}
+			_ => {
+				let reg = dynload.SafeRegistry[WebKitGtkApi].New()
+				_ = gLinuxRegSlot.TrySend(reg)
+				reg
+			}
+		}
+	})
+}
+
+fun ResolveLinuxApi(handle: dynload.DynHandle, path: String) -> WebKitGtkApi ! dynload.DynError {
+	let gtkHandle = match dynload.Open("libgtk-3.so.0") {
+		.Ok(h) => h
+		.Err(e) => return .Err(e)
+	}
+	let gtkInitCheck = try dynload.Sym(gtkHandle, "gtk_init_check")
+	let gtkWindowNew = try dynload.Sym(gtkHandle, "gtk_window_new")
+	let gtkWindowSetTitle = try dynload.Sym(gtkHandle, "gtk_window_set_title")
+	let gtkWindowSetDefaultSize = try dynload.Sym(gtkHandle, "gtk_window_set_default_size")
+	let gtkWindowSetResizable = try dynload.Sym(gtkHandle, "gtk_window_set_resizable")
+	let gtkContainerAdd = try dynload.Sym(gtkHandle, "gtk_container_add")
+	let gtkWidgetShowAll = try dynload.Sym(gtkHandle, "gtk_widget_show_all")
+	let gtkWidgetDestroy = try dynload.Sym(gtkHandle, "gtk_widget_destroy")
+
+	let webkitWebViewNew = try dynload.Sym(handle, "webkit_web_view_new")
+	let webkitWebViewLoadUri = try dynload.Sym(handle, "webkit_web_view_load_uri")
+	let webkitWebViewRunJs = try dynload.Sym(handle, "webkit_web_view_run_javascript")
+	let getSettings: ?dynload.DynSymbol = match dynload.Sym(handle, "webkit_web_view_get_settings") {
+		.Ok(s) => .Some(s)
+		.Err(_) => .None
+	}
+	let setDevExtras: ?dynload.DynSymbol = match dynload.Sym(handle, "webkit_settings_set_enable_developer_extras") {
+		.Ok(s) => .Some(s)
+		.Err(_) => .None
+	}
+	let setUserAgent: ?dynload.DynSymbol = match dynload.Sym(handle, "webkit_settings_set_user_agent") {
+		.Ok(s) => .Some(s)
+		.Err(_) => .None
+	}
+	.Ok(WebKitGtkApi{
+		path: path
+		gtkInitCheck: gtkInitCheck
+		gtkWindowNew: gtkWindowNew
+		gtkWindowSetTitle: gtkWindowSetTitle
+		gtkWindowSetDefaultSize: gtkWindowSetDefaultSize
+		gtkWindowSetResizable: gtkWindowSetResizable
+		gtkContainerAdd: gtkContainerAdd
+		gtkWidgetShowAll: gtkWidgetShowAll
+		gtkWidgetDestroy: gtkWidgetDestroy
+		webkitWebViewNew: webkitWebViewNew
+		webkitWebViewLoadUri: webkitWebViewLoadUri
+		webkitWebViewRunJs: webkitWebViewRunJs
+		webkitWebViewGetSettings: getSettings
+		webkitSettingsSetDevExtras: setDevExtras
+		webkitSettingsSetUserAgent: setUserAgent
+	})
+}
+
+fun LoadLinuxApi(cfg: WebViewConfig) -> WebKitGtkApi ! dynload.DynError {
+	let candidates = ResolveWebViewCandidates(cfg)
+	if cfg.explicitLibraryPath.Len() > 0 {
+		let localReg = dynload.SafeRegistry[WebKitGtkApi].New()
+		return localReg.LoadCandidates(candidates, ResolveLinuxApi)
+	}
+	let reg = GetLinuxRegistry()
+	match reg.Current() {
+		.Some(api) => .Ok(api)
+		.None => reg.LoadCandidates(candidates, ResolveLinuxApi)
+	}
+}
+
+fun PlatformProbeRuntime(cfg: WebViewConfig) -> RuntimeStatus {
+	match LoadLinuxApi(cfg) {
+		.Ok(api) => RuntimeStatus{
+			available: true
+			backend: "webkit2gtk"
+			libraryPath: api.path
+			detail: "WebKit2GTK and GTK3 symbols resolved"
+		}
+		.Err(e) => RuntimeStatus{
+			available: false
+			backend: "unsupported"
+			libraryPath: ""
+			detail: e.ToString()
+		}
+	}
+}
+
+fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHandles ! err.GroveError {
+	let api = match LoadLinuxApi(cfg) {
+		.Ok(a) => a
+		.Err(e) => return .Err(MapDynError("webview.linux.open", e))
+	}
+	// Use gtk_init_check (never gtk_init) so headless hosts without DISPLAY fail cleanly.
+	let initCheckFn = api.gtkInitCheck.AsFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> I32]()
+	if unsafe { initCheckFn.Call(.None, .None) } == 0 {
+		return .Err(err.GroveError.New(.Unsupported, "webview.linux.open", "GTK display unavailable (gtk_init_check returned false)"))
+	}
+	let winNewFn = api.gtkWindowNew.AsFunc[(I32) -> ?*ffi.CVoid]()
+	// GTK_WINDOW_TOPLEVEL = 0
+	let window = match unsafe { winNewFn.Call(0) } {
+		.Some(w) => w
+		.None => return .Err(err.GroveError.New(.Internal, "webview.linux.open", "gtk_window_new returned null"))
+	}
+	let setTitleFn = api.gtkWindowSetTitle.AsFunc[(*ffi.CVoid, *U8) -> Unit]()
+	_ = WithCStringCode(args.title, (ctitle) => {
+		unsafe {
+			setTitleFn.Call(window, ctitle)
+		}
+		0
+	})
+	let setSizeFn = api.gtkWindowSetDefaultSize.AsFunc[(*ffi.CVoid, I32, I32) -> Unit]()
+	unsafe {
+		setSizeFn.Call(window, args.width as I32, args.height as I32)
+	}
+	let setResizableFn = api.gtkWindowSetResizable.AsFunc[(*ffi.CVoid, I32) -> Unit]()
+	let resizableFlag: I32 = if args.resizable { 1 } else { 0 }
+	unsafe {
+		setResizableFn.Call(window, resizableFlag)
+	}
+
+	let viewNewFn = api.webkitWebViewNew.AsFunc[() -> ?*ffi.CVoid]()
+	let webView = match unsafe { viewNewFn.Call() } {
+		.Some(v) => v
+		.None => {
+			let destroyFn = api.gtkWidgetDestroy.AsFunc[(*ffi.CVoid) -> Unit]()
+			unsafe {
+				destroyFn.Call(window)
+			}
+			return .Err(err.GroveError.New(.Internal, "webview.linux.open", "webkit_web_view_new returned null"))
+		}
+	}
+	if let .Some(getSettingsSym) = api.webkitWebViewGetSettings {
+		let getSettingsFn = getSettingsSym.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
+		if let .Some(settings) = unsafe { getSettingsFn.Call(webView) } {
+			if let .Some(setDevSym) = api.webkitSettingsSetDevExtras {
+				let setDevFn = setDevSym.AsFunc[(*ffi.CVoid, I32) -> Unit]()
+				let devFlag: I32 = if args.allowDevTools { 1 } else { 0 }
+				unsafe {
+					setDevFn.Call(settings, devFlag)
+				}
+			}
+			if args.userAgent.Len() > 0 {
+				if let .Some(setUaSym) = api.webkitSettingsSetUserAgent {
+					let setUaFn = setUaSym.AsFunc[(*ffi.CVoid, *U8) -> Unit]()
+					_ = WithCStringCode(args.userAgent, (cua) => {
+						unsafe {
+							setUaFn.Call(settings, cua)
+						}
+						0
+					})
+				}
+			}
+		}
+	}
+	let addFn = api.gtkContainerAdd.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	unsafe {
+		addFn.Call(window, webView)
+	}
+	let loadUriFn = api.webkitWebViewLoadUri.AsFunc[(*ffi.CVoid, *U8) -> Unit]()
+	_ = WithCStringCode(args.url, (curi) => {
+		unsafe {
+			loadUriFn.Call(webView, curi)
+		}
+		0
+	})
+	let showAllFn = api.gtkWidgetShowAll.AsFunc[(*ffi.CVoid) -> Unit]()
+	unsafe {
+		showAllFn.Call(window)
+	}
+	.Ok(PlatformHandles{ window: .Some(window); webView: .Some(webView) })
+}
+
+fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveError {
+	let view = match webView {
+		.Some(v) => v
+		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.linux.eval_js", "missing WebKitWebView handle"))
+	}
+	let api = match GetLinuxRegistry().Current() {
+		.Some(a) => a
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.eval_js", "Linux WebKit2GTK runtime not loaded"))
+	}
+	let runJsFn = api.webkitWebViewRunJs.AsFunc[(*ffi.CVoid, *U8, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	_ = WithCStringCode(script, (cscript) => {
+		unsafe {
+			runJsFn.Call(view, cscript, .None, .None, .None)
+		}
+		0
+	})
+	.Ok(.())
+}
+
+fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
+	_ = webView
+	let win = match window {
+		.Some(w) => w
+		.None => return
+	}
+	let api = match GetLinuxRegistry().Current() {
+		.Some(a) => a
+		.None => return
+	}
+	let destroyFn = api.gtkWidgetDestroy.AsFunc[(*ffi.CVoid) -> Unit]()
+	unsafe {
+		destroyFn.Call(win)
+	}
+}

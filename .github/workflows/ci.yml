@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: "Run the optional manual macOS job"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  LIN_VERSION: "0.20.2"
+
+jobs:
+  check:
+    name: Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lin (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION="$LIN_VERSION" curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+
+      - name: Install Lin (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:LIN_NO_MODIFY_PATH = "1"
+          $env:LIN_VERSION = "${{ env.LIN_VERSION }}"
+          irm https://linlang-dev.github.io/lin/install.ps1 | iex
+          "$HOME\.lin\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify toolchain
+        run: lin --version
+
+      - name: Fetch dependencies
+        run: lin fetch .
+
+      - name: Format check
+        run: lin fmt --check .
+
+      - name: Type check
+        run: lin check --deny-warnings .
+
+      - name: Hygiene checks
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -RInE '(/Use[r]s/|/ho[m]e/|mogu[d]/lin)' . --exclude-dir=.git --exclude-dir=.lin --exclude-dir=.github; then
+            echo "::error::Found forbidden local path or legacy URL"
+            exit 1
+          fi
+          if grep -RInE '"(curl|stty)"|process\.Command' src --include='*.lin' --exclude='*_test.lin'; then
+            echo "::error::grove-webview must not spawn curl/stty subprocesses"
+            exit 1
+          fi
+          # grove-webview is a thin FFI plugin built on std.ffi and dynload by design.
+
+      - name: Run tests
+        run: lin test --no-cache -v .
+
+      - name: Race tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --race -v .
+
+  check-macos-manual:
+    name: Check (macos-latest, manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.macos == true
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Lin (macOS)
+        shell: bash
+        run: |
+          LIN_NO_MODIFY_PATH=1 LIN_VERSION="$LIN_VERSION" curl -fsSL https://linlang-dev.github.io/lin/install.sh | sh
+          echo "$HOME/.lin/bin" >> "$GITHUB_PATH"
+
+      - name: Verify toolchain
+        run: lin --version
+
+      - name: Fetch dependencies
+        run: lin fetch .
+
+      - name: Format check
+        run: lin fmt --check .
+
+      - name: Type check
+        run: lin check --deny-warnings .
+
+      - name: Run tests
+        run: lin test --no-cache -v .

@@ -1,0 +1,391 @@
+@file:When(BuildTarget.IS_TEST)
+
+import grove.desktop
+import grove.err
+import std.os
+import std.strings
+import std.testing
+
+fun RestoreEnv(name: String, previous: ?String) {
+	match previous {
+		.Some(v) => {
+			_ = os.SetEnv(name, v)
+		}
+		.None => {
+			_ = os.UnsetEnv(name)
+		}
+	}
+}
+
+fun AssertUrlOk(t: ^testing.Test, url: String, allowHttps: Bool) {
+	match ValidateLaunchUrl(url, allowHttps) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected URL to be allowed (" + url + "), got: " + e.ToString())
+	}
+}
+
+fun AssertUrlErrKind(t: ^testing.Test, url: String, allowHttps: Bool, expectedKind: err.GroveErrorKind) {
+	match ValidateLaunchUrl(url, allowHttps) {
+		.Ok(_) => t.Fail("expected URL to be rejected: " + url)
+		.Err(e) => {
+			let expectedName = err.GroveError.New(expectedKind, "", "").KindName()
+			t.Equal(e.KindName(), expectedName)
+		}
+	}
+}
+
+fun StringWithNul(prefix: String, suffix: String) -> String {
+	let buf: List[U8] = []
+	buf.AppendSlice(prefix.Bytes())
+	buf.Push(0u8)
+	buf.AppendSlice(suffix.Bytes())
+	String.FromBytes(buf.AsSlice())
+}
+
+// --- Layer 3: Concurrent --race Stress (placed first per C19) ---
+
+@Test
+@When(BuildTarget.HAS_THREADS)
+fun TestConcurrentProbeValidateAndCloseRace(t: ^testing.Test) {
+	let drv = NewHeadlessTestDriver(WebViewConfig{})
+	match drv.Open("http://127.0.0.1:41234/", desktop.WindowOptions{ title: "Race" }) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	let missingCfg = WebViewConfig{ explicitLibraryPath: "__lin_missing_webview_race__.so" }
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let tk = spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 250 {
+				let status = ProbeRuntimeWith(missingCfg)
+				if status.available {
+					ok = false
+				}
+				let goodUrl = if i % 2 == 0 { "http://127.0.0.1:8080/index.html" } else { "http://localhost:5173/app" }
+				match ValidateLaunchUrl(goodUrl, false) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				match ValidateLaunchUrl("javascript:alert(1)", false) {
+					.Ok(_) => {
+						ok = false
+					}
+					.Err(_) => {}
+				}
+				match EscapeJsEvalPayload("window.__x = 'w" + wid.ToString() + "';\n") {
+					.Ok(esc) => {
+						if esc.Len() == 0 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if i == 125 {
+					drv.Close()
+				}
+				_ = drv.IsOpen()
+				i += 1
+			}
+			ok
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	w = 0
+	for w < 4 {
+		t.Assert(tasks[w].Join())
+		w += 1
+	}
+	drv.Close()
+	t.Assert(!drv.IsOpen())
+	t.Equal((*drv.state).hookCloseCalls, 1)
+}
+
+// --- Layer 1: Functional Tests ---
+
+@Test
+fun TestValidateLaunchUrlAllowedCases(t: ^testing.Test) {
+	AssertUrlOk(t, "http://127.0.0.1:8080/", false)
+	AssertUrlOk(t, "http://127.0.0.1:1/index.html?a=1#top", false)
+	AssertUrlOk(t, "http://127.0.0.1:65535", false)
+	AssertUrlOk(t, "http://localhost:3000/app", false)
+	AssertUrlOk(t, "http://[::1]:5173/", false)
+	AssertUrlOk(t, "HTTP://LOCALHOST:9000/health", false)
+
+	// Optional HTTPS remote allowlist.
+	AssertUrlOk(t, "https://example.com/", true)
+	AssertUrlOk(t, "https://api.example.com:8443/v1/chat", true)
+	AssertUrlOk(t, "https://[::1]:8443/", true)
+	AssertUrlOk(t, "https://127.0.0.1:9443/ok", true)
+}
+
+@Test
+fun TestResolveWebViewCandidatesOrderAndDedup(t: ^testing.Test) {
+	let prev = os.LookupEnv(ENV_WEBVIEW_LIB)
+	defer {
+		RestoreEnv(ENV_WEBVIEW_LIB, prev)
+	}
+	// Explicit path takes exclusive precedence (no env/default fallback).
+	_ = os.SetEnv(ENV_WEBVIEW_LIB, "/env/webview.so")
+	let explicit = ResolveWebViewCandidatesForOs("/explicit/custom.so", "linux")
+	t.Equal(explicit.Len(), 1)
+	t.Equal(explicit[0], "/explicit/custom.so")
+
+	// Env path precedes defaults and duplicates are removed preserving order.
+	let linuxCands = ResolveWebViewCandidatesForOs("", "linux")
+	t.Equal(linuxCands.Len(), 3)
+	t.Equal(linuxCands[0], "/env/webview.so")
+	t.Equal(linuxCands[1], "libwebkit2gtk-4.1.so.0")
+	t.Equal(linuxCands[2], "libwebkit2gtk-4.0.so.0")
+
+	_ = os.SetEnv(ENV_WEBVIEW_LIB, "libwebkit2gtk-4.1.so.0")
+	let dedupLinux = ResolveWebViewCandidatesForOs("", "linux")
+	t.Equal(dedupLinux.Len(), 2)
+	t.Equal(dedupLinux[0], "libwebkit2gtk-4.1.so.0")
+	t.Equal(dedupLinux[1], "libwebkit2gtk-4.0.so.0")
+
+	_ = os.UnsetEnv(ENV_WEBVIEW_LIB)
+	let winCands = ResolveWebViewCandidatesForOs("", "windows")
+	t.Equal(winCands.Len(), 1)
+	t.Equal(winCands[0], "WebView2Loader.dll")
+
+	let macCands = ResolveWebViewCandidatesForOs("", "macos")
+	t.Equal(macCands.Len(), 2)
+	t.Equal(macCands[0], "/usr/lib/libobjc.A.dylib")
+	t.Equal(macCands[1], "libobjc.A.dylib")
+
+	t.Equal(BackendNameForOs("windows"), "webview2")
+	t.Equal(BackendNameForOs("macos"), "wkwebview")
+	t.Equal(BackendNameForOs("linux"), "webkit2gtk")
+	t.Equal(BackendNameForOs("plan9"), "unsupported")
+}
+
+@Test
+fun TestEscapeJsEvalPayload(t: ^testing.Test) {
+	// Fast path: unchanged when no escape bytes exist.
+	match EscapeJsEvalPayload("1 + 2") {
+		.Ok(s) => t.Equal(s, "1 + 2")
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+	match EscapeJsEvalPayload("") {
+		.Ok(s) => t.Equal(s, "")
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	// Escape quotes, backslash, CRLF, TAB, </script>, and control byte 0x01 / 0x7f.
+	let ctrlBytes: List[U8] = [0x01u8, 0x7Fu8]
+	let ctrls = String.FromBytes(ctrlBytes.AsSlice())
+	let input = "const s = \"a\\b\"; 'c'\r\n\t</script>" + ctrls
+	match EscapeJsEvalPayload(input) {
+		.Ok(esc) => {
+			t.Equal(esc, "const s = \\\"a\\\\b\\\"; \\'c\\'\\r\\n\\t<\\/script>\\x01\\x7f")
+			t.Assert(!esc.Contains("\n"))
+			t.Assert(!esc.Contains("\r"))
+			t.Assert(!esc.Contains("</"))
+		}
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	// Escape Unicode line terminators U+2028 and U+2029.
+	let sepBytes: List[U8] = [0xE2u8, 0x80u8, 0xA8u8, 0xE2u8, 0x80u8, 0xA9u8]
+	let seps = String.FromBytes(sepBytes.AsSlice())
+	match EscapeJsEvalPayload(seps) {
+		.Ok(esc) => t.Equal(esc, "\\u2028\\u2029")
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+}
+
+@Test
+fun TestBuildWindowInitArgsAndTraitLifecycle(t: ^testing.Test) {
+	let opts = desktop.WindowOptions{
+		title: "My App"
+		width: 1024
+		height: 768
+		minWidth: 400
+		minHeight: 300
+		resizable: true
+		debug: false
+	}
+	let cfg = WebViewConfig{
+		allowHttpsRemote: false
+		allowDevTools: true
+		userAgent: "GroveDesktop/0.1"
+	}
+	match BuildWindowInitArgs("http://127.0.0.1:4567/", opts, cfg) {
+		.Ok(args) => {
+			t.Equal(args.url, "http://127.0.0.1:4567/")
+			t.Equal(args.title, "My App")
+			t.Equal(args.width, 1024)
+			t.Equal(args.height, 768)
+			t.Assert(args.allowDevTools)
+			t.Equal(args.userAgent, "GroveDesktop/0.1")
+		}
+		.Err(e) => t.Fail("BuildWindowInitArgs failed: " + e.ToString())
+	}
+
+	// Verify NativeWebViewDriver implements grove.desktop.WebViewDriver trait object.
+	let drv = NewHeadlessTestDriver(cfg)
+	t.Assert(!drv.IsOpen())
+	let traitDrv: dyn desktop.WebViewDriver = drv
+	match traitDrv.Open("http://127.0.0.1:4567/", opts) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(drv.IsOpen())
+	match traitDrv.EvalJs("window.__ready = true;\n") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("EvalJs failed: " + e.ToString())
+	}
+	t.Equal((*drv.state).hookEvalCalls, 1)
+	t.Equal((*drv.state).hookLastEscapedScript, "window.__ready = true;\\n")
+
+	// Double open rejected while open.
+	match traitDrv.Open("http://127.0.0.1:4567/", opts) {
+		.Ok(_) => t.Fail("double Open must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+
+	// Close is idempotent.
+	traitDrv.Close()
+	traitDrv.Close()
+	t.Assert(!drv.IsOpen())
+	t.Equal((*drv.state).hookCloseCalls, 1)
+
+	// EvalJs after Close fails cleanly.
+	match traitDrv.EvalJs("1+1") {
+		.Ok(_) => t.Fail("EvalJs after Close must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+}
+
+@Test
+fun TestProbeRuntimeStructureNoPanic(t: ^testing.Test) {
+	let status = ProbeRuntime()
+	if status.available {
+		let validBackend = status.backend == "webview2" || status.backend == "wkwebview" || status.backend == "webkit2gtk"
+		t.Assert(validBackend, "unexpected backend: " + status.backend)
+		t.Assert(status.libraryPath.Len() > 0)
+	} else {
+		t.Equal(status.backend, "unsupported")
+		t.Assert(status.detail.Len() > 0)
+	}
+}
+
+// --- Layer 2: Adversarial Security Matrix ---
+
+@Test
+fun TestValidateLaunchUrlAdversarialMatrix(t: ^testing.Test) {
+	// Dangerous schemes unconditionally rejected.
+	AssertUrlErrKind(t, "", false, .InvalidInput)
+	AssertUrlErrKind(t, "file:///etc/passwd", false, .InvalidInput)
+	AssertUrlErrKind(t, "file:///etc/passwd", true, .InvalidInput)
+	AssertUrlErrKind(t, "javascript:alert(1)", false, .InvalidInput)
+	AssertUrlErrKind(t, "javascript:alert(1)", true, .InvalidInput)
+	AssertUrlErrKind(t, "data:text/html,<script>alert(1)</script>", false, .InvalidInput)
+	AssertUrlErrKind(t, "vbscript:msgbox(1)", true, .InvalidInput)
+	AssertUrlErrKind(t, "ftp://127.0.0.1:21/", true, .InvalidInput)
+	AssertUrlErrKind(t, "about:blank", true, .InvalidInput)
+
+	// Non-loopback HTTP & missing/invalid ports.
+	AssertUrlErrKind(t, "http://evil.com/", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://evil.com:80/", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://127.0.0.1.evil.com:8080/", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://127.0.0.1/", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://localhost/app", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://[::1]/app", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://127.0.0.1:0/", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://127.0.0.1:65536/", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://127.0.0.1:080/", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://127.0.0.1:abc/", false, .InvalidInput)
+
+	// HTTPS rejected when disabled; still strict when enabled.
+	AssertUrlErrKind(t, "https://example.com/", false, .InvalidInput)
+	AssertUrlErrKind(t, "https:///empty-host", true, .InvalidInput)
+	AssertUrlErrKind(t, "https://user:pass@example.com/", true, .InvalidInput)
+	AssertUrlErrKind(t, "https://-bad.example.com/", true, .InvalidInput)
+	AssertUrlErrKind(t, "https://a..b.example.com/", true, .InvalidInput)
+
+	// Userinfo / encoded authority / backslash confusion.
+	AssertUrlErrKind(t, "http://127.0.0.1@evil.com:8080/", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://user@127.0.0.1:8080/", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://127.0.0.1%40evil.com:8080/", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://127.0.0.1\\@evil.com:8080/", false, .InvalidInput)
+
+	// Control bytes, CRLF, whitespace, NUL.
+	AssertUrlErrKind(t, "http://127.0.0.1:8080/\r\nX-Inject: 1", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://127.0.0.1:8080/\n", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://127.0.0.1:8080/ has space", false, .InvalidInput)
+	AssertUrlErrKind(t, "http://127.0.0.1:8080/\t", false, .InvalidInput)
+	AssertUrlErrKind(t, StringWithNul("http://127.0.0.1:8080/", "tail"), false, .InvalidInput)
+
+	// Exact MAX_URL_BYTES boundary (pass at limit, LimitExceeded at limit + 1).
+	let prefix = "http://127.0.0.1:8080/"
+	let exactOk = prefix + "a".Repeat(MAX_URL_BYTES - prefix.Len())
+	AssertUrlOk(t, exactOk, false)
+	let tooLong = exactOk + "a"
+	AssertUrlErrKind(t, tooLong, false, .LimitExceeded)
+}
+
+@Test
+fun TestNulMissingLibraryAndOpenGuards(t: ^testing.Test) {
+	// NUL in JS payload rejected.
+	match EscapeJsEvalPayload(StringWithNul("window.a", "b")) {
+		.Ok(_) => t.Fail("NUL in JS payload must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+
+	// NUL in explicitLibraryPath and userAgent rejected gracefully (no panic).
+	let badLibStatus = ProbeRuntimeWith(WebViewConfig{ explicitLibraryPath: StringWithNul("missing/a", ".so") })
+	t.Assert(!badLibStatus.available)
+	t.Equal(badLibStatus.backend, "unsupported")
+
+	let badUaStatus = ProbeRuntimeWith(WebViewConfig{ userAgent: StringWithNul("Agent", "1") })
+	t.Assert(!badUaStatus.available)
+
+	match NativeDriverWith(WebViewConfig{ userAgent: "Bad\r\nHeader" }) {
+		.Ok(_) => t.Fail("CRLF in userAgent must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+
+	// Missing shared library path returns available: false and Unsupported (zero panic).
+	let missingCfg = WebViewConfig{ explicitLibraryPath: "__nonexistent_grove_webview_lib__.so" }
+	let missingStatus = ProbeRuntimeWith(missingCfg)
+	t.Assert(!missingStatus.available)
+	t.Equal(missingStatus.backend, "unsupported")
+	match NativeDriverWith(missingCfg) {
+		.Ok(_) => t.Fail("NativeDriverWith missing library must fail")
+		.Err(e) => t.Equal(e.KindName(), "Unsupported")
+	}
+
+	// Open rejects malicious URL and NUL title before marking driver open.
+	let drv = NewHeadlessTestDriver(WebViewConfig{})
+	match drv.Open("file:///etc/passwd", desktop.WindowOptions{ title: "Bad" }) {
+		.Ok(_) => t.Fail("file:// URL must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	t.Assert(!drv.IsOpen())
+	match drv.Open("http://127.0.0.1:8080/", desktop.WindowOptions{ title: StringWithNul("My", "App") }) {
+		.Ok(_) => t.Fail("NUL title must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	t.Assert(!drv.IsOpen())
+	match drv.Open("http://127.0.0.1:8080/", desktop.WindowOptions{ title: "BadSize"; width: 0; height: 600 }) {
+		.Ok(_) => t.Fail("zero width must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidConfig")
+	}
+	t.Assert(!drv.IsOpen())
+}

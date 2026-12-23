@@ -1,0 +1,12 @@
+[package]
+name = "grove-webview"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Thin cross-platform native WebView FFI plugin for grove.desktop (WebView2 / WKWebView / WebKit2GTK) built on dynload."
+description_zh = "面向 grove.desktop 的跨平台轻量原生 WebView FFI 插件（WebView2 / WKWebView / WebKit2GTK），基于 dynload 动态加载。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/grove" = ">=0.3.3"
+"lin-community/dynload" = ">=0.1.2"

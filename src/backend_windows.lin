@@ -1,0 +1,140 @@
+//! Windows WebView2 dynamic loader backend (`WebView2Loader.dll` + `user32.dll`).
+
+@file:When(BuildTarget.OS == .Windows)
+
+import core.ffi
+import dynload
+import grove.err
+
+struct WebView2Api {
+	path: String
+	createEnvWithOptions: dynload.DynSymbol
+	getAvailableVersion: ?dynload.DynSymbol
+	compareVersions: ?dynload.DynSymbol
+	createWindowExA: ?dynload.DynSymbol
+	destroyWindow: ?dynload.DynSymbol
+	showWindow: ?dynload.DynSymbol
+}
+
+let gWindowsRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
+let gWindowsRegSlot: Channel[dynload.SafeRegistry[WebView2Api]] = Channel[dynload.SafeRegistry[WebView2Api]].New(1)
+
+fun GetWindowsRegistry() -> dynload.SafeRegistry[WebView2Api] {
+	gWindowsRegLock.With(() => {
+		match gWindowsRegSlot.TryRecv() {
+			.Ok(reg) => {
+				_ = gWindowsRegSlot.TrySend(reg)
+				reg
+			}
+			_ => {
+				let reg = dynload.SafeRegistry[WebView2Api].New()
+				_ = gWindowsRegSlot.TrySend(reg)
+				reg
+			}
+		}
+	})
+}
+
+fun ResolveWebView2Api(handle: dynload.DynHandle, path: String) -> WebView2Api ! dynload.DynError {
+	let createEnv = try dynload.Sym(handle, "CreateCoreWebView2EnvironmentWithOptions")
+	let getVer: ?dynload.DynSymbol = match dynload.Sym(handle, "GetAvailableCoreWebView2BrowserVersionString") {
+		.Ok(sym) => .Some(sym)
+		.Err(_) => .None
+	}
+	let cmpVer: ?dynload.DynSymbol = match dynload.Sym(handle, "CompareBrowserVersions") {
+		.Ok(sym) => .Some(sym)
+		.Err(_) => .None
+	}
+	var createWin: ?dynload.DynSymbol = .None
+	var destroyWin: ?dynload.DynSymbol = .None
+	var showWin: ?dynload.DynSymbol = .None
+	match dynload.Open("user32.dll") {
+		.Ok(u32) => {
+			createWin = match dynload.Sym(u32, "CreateWindowExA") {
+				.Ok(sym) => .Some(sym)
+				.Err(_) => .None
+			}
+			destroyWin = match dynload.Sym(u32, "DestroyWindow") {
+				.Ok(sym) => .Some(sym)
+				.Err(_) => .None
+			}
+			showWin = match dynload.Sym(u32, "ShowWindow") {
+				.Ok(sym) => .Some(sym)
+				.Err(_) => .None
+			}
+		}
+		.Err(_) => {}
+	}
+	.Ok(WebView2Api{
+		path: path
+		createEnvWithOptions: createEnv
+		getAvailableVersion: getVer
+		compareVersions: cmpVer
+		createWindowExA: createWin
+		destroyWindow: destroyWin
+		showWindow: showWin
+	})
+}
+
+fun LoadWindowsApi(cfg: WebViewConfig) -> WebView2Api ! dynload.DynError {
+	let candidates = ResolveWebViewCandidates(cfg)
+	if cfg.explicitLibraryPath.Len() > 0 {
+		let localReg = dynload.SafeRegistry[WebView2Api].New()
+		return localReg.LoadCandidates(candidates, ResolveWebView2Api)
+	}
+	let reg = GetWindowsRegistry()
+	match reg.Current() {
+		.Some(api) => .Ok(api)
+		.None => reg.LoadCandidates(candidates, ResolveWebView2Api)
+	}
+}
+
+fun PlatformProbeRuntime(cfg: WebViewConfig) -> RuntimeStatus {
+	match LoadWindowsApi(cfg) {
+		.Ok(api) => RuntimeStatus{
+			available: true
+			backend: "webview2"
+			libraryPath: api.path
+			detail: "WebView2Loader symbols resolved"
+		}
+		.Err(e) => RuntimeStatus{
+			available: false
+			backend: "unsupported"
+			libraryPath: ""
+			detail: e.ToString()
+		}
+	}
+}
+
+fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHandles ! err.GroveError {
+	let api = match LoadWindowsApi(cfg) {
+		.Ok(a) => a
+		.Err(e) => return .Err(MapDynError("webview.windows.open", e))
+	}
+	_ = api
+	_ = args
+	// Creating a live WebView2 controller requires a Win32 COM completion-handler vtable
+	// and STA message loop pump; fail cleanly instead of passing a null COM handler.
+	.Err(err.GroveError.New(.Unsupported, "webview.windows.open", "WebView2 COM host pump is not yet wired in 0.1.0; see README Known Limitations"))
+}
+
+fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveError {
+	_ = webView
+	_ = script
+	.Err(err.GroveError.New(.Unsupported, "webview.windows.eval_js", "WebView2 COM script execution requires an active controller"))
+}
+
+fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
+	_ = webView
+	if let .Some(hwnd) = window {
+		match GetWindowsRegistry().Current() {
+			.Some(api) => {
+				if let .Some(destroySym) = api.destroyWindow {
+					let destroyFn = destroySym.AsFunc[(*ffi.CVoid) -> I32]()
+					_ = unsafe { destroyFn.Call(hwnd) }
+				}
+			}
+			.None => {}
+		}
+	}
+}

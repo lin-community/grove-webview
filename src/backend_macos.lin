@@ -1,0 +1,295 @@
+//! macOS WKWebView dynamic loader backend (`libobjc.A.dylib` + AppKit / WebKit frameworks).
+
+@file:When(BuildTarget.OS == .MacOS)
+
+import core.ffi
+import dynload
+import grove.err
+
+struct ObjcApi {
+	path: String
+	objcGetClass: dynload.DynSymbol
+	selRegisterName: dynload.DynSymbol
+	objcMsgSend: dynload.DynSymbol
+	webkitPath: String
+}
+
+let gMacRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
+let gMacRegSlot: Channel[dynload.SafeRegistry[ObjcApi]] = Channel[dynload.SafeRegistry[ObjcApi]].New(1)
+
+fun GetMacRegistry() -> dynload.SafeRegistry[ObjcApi] {
+	gMacRegLock.With(() => {
+		match gMacRegSlot.TryRecv() {
+			.Ok(reg) => {
+				_ = gMacRegSlot.TrySend(reg)
+				reg
+			}
+			_ => {
+				let reg = dynload.SafeRegistry[ObjcApi].New()
+				_ = gMacRegSlot.TrySend(reg)
+				reg
+			}
+		}
+	})
+}
+
+fun LookupObjcClass(getClassSym: dynload.DynSymbol, name: String) -> ?*ffi.CVoid {
+	let getClassFn = getClassSym.AsFunc[(*U8) -> ?*ffi.CVoid]()
+	WithCStringPtr(name, (cname) => unsafe { getClassFn.Call(cname) })
+}
+
+fun RegisterObjcSel(selSym: dynload.DynSymbol, name: String) -> ?*ffi.CVoid {
+	let selFn = selSym.AsFunc[(*U8) -> ?*ffi.CVoid]()
+	WithCStringPtr(name, (cname) => unsafe { selFn.Call(cname) })
+}
+
+fun MakeNSString(api: ObjcApi, text: String) -> ?*ffi.CVoid {
+	let cls = match LookupObjcClass(api.objcGetClass, "NSString") {
+		.Some(c) => c
+		.None => return .None
+	}
+	let sel = match RegisterObjcSel(api.selRegisterName, "stringWithUTF8String:") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let msg = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *U8) -> ?*ffi.CVoid]()
+	WithCStringPtr(text, (ctext) => unsafe { msg.Call(cls, sel, ctext) })
+}
+
+fun ResolveMacApi(handle: dynload.DynHandle, path: String) -> ObjcApi ! dynload.DynError {
+	let getClassSym = try dynload.Sym(handle, "objc_getClass")
+	let selSym = try dynload.Sym(handle, "sel_registerName")
+	let msgSym = try dynload.Sym(handle, "objc_msgSend")
+	let webkitCandidates: List[String] = ["/System/Library/Frameworks/WebKit.framework/WebKit", "WebKit.framework/WebKit"]
+	let appkitCandidates: List[String] = ["/System/Library/Frameworks/AppKit.framework/AppKit", "AppKit.framework/AppKit"]
+	var appkitLoaded = false
+	var i: I64 = 0
+	for i < appkitCandidates.Len() {
+		if let .Ok(_) = dynload.Open(appkitCandidates[i]) {
+			appkitLoaded = true
+			break
+		}
+		i += 1
+	}
+	if !appkitLoaded {
+		return .Err(dynload.DynError.New(.OpenFailed, "unable to open AppKit framework"))
+	}
+	var webkitPath = ""
+	i = 0
+	for i < webkitCandidates.Len() {
+		if let .Ok(_) = dynload.Open(webkitCandidates[i]) {
+			webkitPath = webkitCandidates[i]
+			break
+		}
+		i += 1
+	}
+	if webkitPath.Len() == 0 {
+		return .Err(dynload.DynError.New(.OpenFailed, "unable to open WebKit framework"))
+	}
+	// Verify required Objective-C classes exist without instantiating NSApplication or NSWindow.
+	if LookupObjcClass(getClassSym, "NSWindow") == .None {
+		return .Err(dynload.DynError.New(.SymbolNotFound, "missing Objective-C class 'NSWindow'"))
+	}
+	if LookupObjcClass(getClassSym, "WKWebView") == .None {
+		return .Err(dynload.DynError.New(.SymbolNotFound, "missing Objective-C class 'WKWebView'"))
+	}
+	.Ok(ObjcApi{
+		path: path
+		objcGetClass: getClassSym
+		selRegisterName: selSym
+		objcMsgSend: msgSym
+		webkitPath: webkitPath
+	})
+}
+
+fun LoadMacApi(cfg: WebViewConfig) -> ObjcApi ! dynload.DynError {
+	let candidates = ResolveWebViewCandidates(cfg)
+	if cfg.explicitLibraryPath.Len() > 0 {
+		let localReg = dynload.SafeRegistry[ObjcApi].New()
+		return localReg.LoadCandidates(candidates, ResolveMacApi)
+	}
+	let reg = GetMacRegistry()
+	match reg.Current() {
+		.Some(api) => .Ok(api)
+		.None => reg.LoadCandidates(candidates, ResolveMacApi)
+	}
+}
+
+fun PlatformProbeRuntime(cfg: WebViewConfig) -> RuntimeStatus {
+	match LoadMacApi(cfg) {
+		.Ok(api) => RuntimeStatus{
+			available: true
+			backend: "wkwebview"
+			libraryPath: api.path
+			detail: "AppKit NSWindow and WebKit WKWebView symbols resolved"
+		}
+		.Err(e) => RuntimeStatus{
+			available: false
+			backend: "unsupported"
+			libraryPath: ""
+			detail: e.ToString()
+		}
+	}
+}
+
+fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHandles ! err.GroveError {
+	let api = match LoadMacApi(cfg) {
+		.Ok(a) => a
+		.Err(e) => return .Err(MapDynError("webview.macos.open", e))
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msg1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msgInitWin = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64, F64, F64, F64, U64, U64, Bool) -> ?*ffi.CVoid]()
+
+	let nsWindowCls = match LookupObjcClass(api.objcGetClass, "NSWindow") {
+		.Some(c) => c
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.open", "missing NSWindow class"))
+	}
+	let wkCls = match LookupObjcClass(api.objcGetClass, "WKWebView") {
+		.Some(c) => c
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.open", "missing WKWebView class"))
+	}
+	let nsUrlCls = match LookupObjcClass(api.objcGetClass, "NSURL") {
+		.Some(c) => c
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.open", "missing NSURL class"))
+	}
+	let nsReqCls = match LookupObjcClass(api.objcGetClass, "NSURLRequest") {
+		.Some(c) => c
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.open", "missing NSURLRequest class"))
+	}
+	let selAlloc = match RegisterObjcSel(api.selRegisterName, "alloc") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel alloc"))
+	}
+	let selInit = match RegisterObjcSel(api.selRegisterName, "init") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel init"))
+	}
+	let selInitWin = match RegisterObjcSel(api.selRegisterName, "initWithContentRect:styleMask:backing:defer:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel initWithContentRect"))
+	}
+	let selSetTitle = match RegisterObjcSel(api.selRegisterName, "setTitle:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel setTitle:"))
+	}
+	let selSetContent = match RegisterObjcSel(api.selRegisterName, "setContentView:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel setContentView:"))
+	}
+	let selUrlWithStr = match RegisterObjcSel(api.selRegisterName, "URLWithString:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel URLWithString:"))
+	}
+	let selReqWithUrl = match RegisterObjcSel(api.selRegisterName, "requestWithURL:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel requestWithURL:"))
+	}
+	let selLoadReq = match RegisterObjcSel(api.selRegisterName, "loadRequest:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel loadRequest:"))
+	}
+	let selCenter = match RegisterObjcSel(api.selRegisterName, "center") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel center"))
+	}
+	let selMakeKey = match RegisterObjcSel(api.selRegisterName, "makeKeyAndOrderFront:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel makeKeyAndOrderFront:"))
+	}
+
+	// NSWindowStyleMask: Titled(1) | Closable(2) | Miniaturizable(4) | Resizable(8)
+	let styleMask: U64 = if args.resizable { 15u64 } else { 7u64 }
+	let winAlloc = match unsafe { msg0.Call(nsWindowCls, selAlloc) } {
+		.Some(p) => p
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "NSWindow alloc returned nil"))
+	}
+	// NSBackingStoreBuffered = 2
+	let window = match unsafe { msgInitWin.Call(winAlloc, selInitWin, 0.0, 0.0, args.width as F64, args.height as F64, styleMask, 2u64, false) } {
+		.Some(w) => w
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "NSWindow init returned nil"))
+	}
+	if let .Some(nsTitle) = MakeNSString(api, args.title) {
+		unsafe {
+			msgVoid1.Call(window, selSetTitle, .Some(nsTitle))
+		}
+	}
+	let wkAlloc = match unsafe { msg0.Call(wkCls, selAlloc) } {
+		.Some(p) => p
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "WKWebView alloc returned nil"))
+	}
+	let webView = match unsafe { msg0.Call(wkAlloc, selInit) } {
+		.Some(v) => v
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "WKWebView init returned nil"))
+	}
+	if args.userAgent.Len() > 0 {
+		if let .Some(selUa) = RegisterObjcSel(api.selRegisterName, "setCustomUserAgent:") {
+			if let .Some(nsUa) = MakeNSString(api, args.userAgent) {
+				unsafe {
+					msgVoid1.Call(webView, selUa, .Some(nsUa))
+				}
+			}
+		}
+	}
+	unsafe {
+		msgVoid1.Call(window, selSetContent, .Some(webView))
+	}
+	if let .Some(nsUrlStr) = MakeNSString(api, args.url) {
+		if let .Some(nsUrl) = unsafe { msg1.Call(nsUrlCls, selUrlWithStr, nsUrlStr) } {
+			if let .Some(nsReq) = unsafe { msg1.Call(nsReqCls, selReqWithUrl, nsUrl) } {
+				_ = unsafe { msg1.Call(webView, selLoadReq, nsReq) }
+			}
+		}
+	}
+	unsafe {
+		msgVoid0.Call(window, selCenter)
+	}
+	unsafe {
+		msgVoid1.Call(window, selMakeKey, .None)
+	}
+	.Ok(PlatformHandles{ window: .Some(window); webView: .Some(webView) })
+}
+
+fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveError {
+	let view = match webView {
+		.Some(v) => v
+		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.macos.eval_js", "missing WKWebView handle"))
+	}
+	let api = match GetMacRegistry().Current() {
+		.Some(a) => a
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.eval_js", "macOS runtime not loaded"))
+	}
+	let selEval = match RegisterObjcSel(api.selRegisterName, "evaluateJavaScript:completionHandler:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.eval_js", "missing sel evaluateJavaScript:completionHandler:"))
+	}
+	let nsScript = match MakeNSString(api, script) {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.eval_js", "failed to create NSString for script"))
+	}
+	let msgEval = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	unsafe {
+		msgEval.Call(view, selEval, nsScript, .None)
+	}
+	.Ok(.())
+}
+
+fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
+	_ = webView
+	let win = match window {
+		.Some(w) => w
+		.None => return
+	}
+	let api = match GetMacRegistry().Current() {
+		.Some(a) => a
+		.None => return
+	}
+	if let .Some(selClose) = RegisterObjcSel(api.selRegisterName, "close") {
+		let msgClose = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+		unsafe {
+			msgClose.Call(win, selClose)
+		}
+	}
+}

@@ -1,0 +1,586 @@
+//! Core configuration, status, validation, candidate resolution, and shared state types
+//! for `grove-webview`.
+
+import dynload
+import grove.desktop
+import grove.err
+import std.alloc
+import std.ffi as sffi
+
+/// Package version.
+pub const VERSION: String = "0.1.0"
+
+/// Environment variable overriding the native WebView shared library path.
+pub const ENV_WEBVIEW_LIB: String = "GROVE_WEBVIEW_LIB"
+
+/// Maximum allowed launch URL length in bytes.
+pub const MAX_URL_BYTES: I64 = 8192
+
+/// Maximum allowed window title length in bytes.
+pub const MAX_TITLE_BYTES: I64 = 1024
+
+/// Maximum allowed custom User-Agent length in bytes.
+pub const MAX_USER_AGENT_BYTES: I64 = 2048
+
+/// Default maximum JS eval payload length in bytes (16 MiB).
+pub const DEFAULT_MAX_SCRIPT_BYTES: I64 = 16777216
+
+/// Stack buffer size for NUL-terminated C-string conversion fast path.
+const CSTRING_STACK_CAP: I64 = 1024
+
+/// Lowercase hexadecimal lookup table in `.rodata` (`Slice[U8]`, avoids top-level `const Array`).
+const HEX_DIGITS: Slice[U8] = b"0123456789abcdef"
+
+/// Configuration passed when probing or constructing a `NativeWebViewDriver`.
+pub struct WebViewConfig {
+	pub explicitLibraryPath: String = ""
+	pub allowHttpsRemote: Bool = false
+	pub allowDevTools: Bool = false
+	pub userAgent: String = ""
+}
+
+/// Result of probing the host OS for a usable native WebView runtime.
+pub struct RuntimeStatus {
+	pub available: Bool
+	pub backend: String
+	pub libraryPath: String
+	pub detail: String
+}
+
+/// Validated, normalized window initialization arguments ready for a platform backend.
+pub struct WindowInitArgs {
+	pub url: String
+	pub title: String
+	pub width: I64
+	pub height: I64
+	pub minWidth: I64
+	pub minHeight: I64
+	pub resizable: Bool
+	pub allowDevTools: Bool
+	pub userAgent: String
+}
+
+/// Returns the canonical backend name for a normalized OS identifier.
+pub fun BackendNameForOs(osName: String) -> String {
+	if osName == "windows" {
+		"webview2"
+	} else if osName == "macos" {
+		"wkwebview"
+	} else if osName == "linux" {
+		"webkit2gtk"
+	} else {
+		"unsupported"
+	}
+}
+
+/// Returns ordered default native WebView library candidates for `osName`.
+pub fun DefaultLibraryCandidatesForOs(osName: String) -> List[String] {
+	if osName == "windows" {
+		["WebView2Loader.dll"]
+	} else if osName == "macos" {
+		["/usr/lib/libobjc.A.dylib", "libobjc.A.dylib"]
+	} else {
+		["libwebkit2gtk-4.1.so.0", "libwebkit2gtk-4.0.so.0"]
+	}
+}
+
+/// Resolves ordered native WebView library candidates for the current host via `dynload.ResolveCandidates`.
+pub fun ResolveWebViewCandidates(cfg: WebViewConfig) -> List[String] {
+	dynload.ResolveCandidates(cfg.explicitLibraryPath, ENV_WEBVIEW_LIB, DefaultLibraryCandidatesForOs(dynload.HostOsName()))
+}
+
+/// Resolves ordered native WebView library candidates for an explicit OS identifier via `dynload.ResolveCandidates`.
+pub fun ResolveWebViewCandidatesForOs(explicitPath: String, osName: String) -> List[String] {
+	dynload.ResolveCandidates(explicitPath, ENV_WEBVIEW_LIB, DefaultLibraryCandidatesForOs(osName))
+}
+
+/// Returns `true` if `s` contains an embedded NUL (`\0`) byte.
+pub fun ContainsNulByte(s: String) -> Bool {
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == 0u8 { return true }
+		i += 1
+	}
+	false
+}
+
+/// Validates a string bound for a native C API (`title`, `userAgent`, etc.).
+///
+/// Rejects embedded NUL bytes and inputs exceeding `maxBytes`. When `rejectControls` is `true`,
+/// also rejects ASCII control bytes (`< 0x20` and `0x7F`) such as CRLF.
+pub fun ValidateCStringField(fieldName: String, value: String, maxBytes: I64, rejectControls: Bool) -> Unit ! err.GroveError {
+	let bs = value.Bytes()
+	if bs.Len() > maxBytes {
+		return .Err(err.GroveError.New(.LimitExceeded, "webview.validate", fieldName + " exceeds maximum length"))
+	}
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == 0u8 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.validate", fieldName + " must not contain NUL bytes"))
+		}
+		if rejectControls && (b < 0x20u8 || b == 0x7Fu8) {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.validate", fieldName + " must not contain control characters"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+@NoGC
+fun AsciiLowerByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' {
+		b + 32u8
+	} else {
+		b
+	}
+}
+
+@NoGC
+fun SliceEqualsAsciiLower(bs: Slice[U8], start: I64, end: I64, lowerLit: Slice[U8]) -> Bool {
+	let len = end - start
+	if len != lowerLit.Len() { return false }
+	var i: I64 = 0
+	for i < len {
+		if AsciiLowerByte(bs[start + i]) != lowerLit[i] { return false }
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun ParsePortSlice(bs: Slice[U8], start: I64, end: I64) -> I64 {
+	let len = end - start
+	if len == 0 || len > 5 { return -1 }
+	// Reject leading zero ports such as ":0" or ":080".
+	if bs[start] == b'0' { return -1 }
+	var acc: I64 = 0
+	var i = start
+	for i < end {
+		let b = bs[i]
+		if b < b'0' || b > b'9' { return -1 }
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if acc < 1 || acc > 65535 { return -1 }
+	acc
+}
+
+@NoGC
+fun IsValidRemoteHostChar(b: U8) -> Bool {
+	b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'.' || b == b'-'
+}
+
+@NoGC
+fun IsValidIpv6Char(b: U8) -> Bool {
+	b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F' || b == b':' || b == b'.'
+}
+
+@NoGC
+fun IsValidRemoteHost(bs: Slice[U8], start: I64, end: I64) -> Bool {
+	let len = end - start
+	if len == 0 { return false }
+	if bs[start] == b'.' || bs[end - 1] == b'.' || bs[start] == b'-' || bs[end - 1] == b'-' {
+		return false
+	}
+	var prevDot = false
+	var prevDash = false
+	var i = start
+	for i < end {
+		let b = bs[i]
+		if !IsValidRemoteHostChar(b) { return false }
+		if b == b'.' {
+			if prevDot || prevDash { return false }
+			prevDot = true
+			prevDash = false
+		} else if b == b'-' {
+			if prevDot { return false }
+			prevDot = false
+			prevDash = true
+		} else {
+			prevDot = false
+			prevDash = false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun IsValidBracketedIpv6Host(bs: Slice[U8], start: I64, closeIdx: I64) -> Bool {
+	if closeIdx <= start + 1 { return false }
+	var i = start + 1
+	for i < closeIdx {
+		if !IsValidIpv6Char(bs[i]) { return false }
+		i += 1
+	}
+	true
+}
+
+/// Validates a URL before it is passed to any native WebView navigation API.
+///
+/// - When `allowHttpsRemote == false` (default), permits **only** loopback HTTP URLs with an
+///   explicit valid port (`1..65535`): `http://127.0.0.1:<port>/...`,
+///   `http://localhost:<port>/...`, or `http://[::1]:<port>/...`.
+/// - When `allowHttpsRemote == true`, additionally permits valid `https://` URLs with a
+///   non-empty host (and optional valid port).
+/// - Unconditionally rejects empty URLs, URLs exceeding `MAX_URL_BYTES`, control bytes/CRLF/NUL,
+///   ASCII whitespace, userinfo (`@`), encoded authority escapes (`%`), backslashes in the
+///   authority, and dangerous schemes (`file://`, `javascript:`, `data:`, `vbscript:`, etc.).
+pub fun ValidateLaunchUrl(url: String, allowHttpsRemote: Bool) -> Unit ! err.GroveError {
+	let bs = url.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL must not be empty"))
+	}
+	if n > MAX_URL_BYTES {
+		return .Err(err.GroveError.New(.LimitExceeded, "webview.url", "launch URL exceeds maximum length"))
+	}
+	// Reject NUL, control characters (including CR/LF/TAB), space, and DEL anywhere.
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b <= 0x20u8 || b == 0x7Fu8 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL must not contain whitespace or control bytes"))
+		}
+		i += 1
+	}
+	// Find scheme separator ':'.
+	var colonIdx: I64 = -1
+	i = 0
+	for i < n {
+		if bs[i] == b':' {
+			colonIdx = i
+			break
+		}
+		i += 1
+	}
+	if colonIdx <= 0 {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL is missing a valid scheme"))
+	}
+	let isHttp = SliceEqualsAsciiLower(bs, 0, colonIdx, b"http")
+	let isHttps = SliceEqualsAsciiLower(bs, 0, colonIdx, b"https")
+	if !isHttp && !isHttps {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "unsupported URL scheme"))
+	}
+	if isHttps && !allowHttpsRemote {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "https remote URLs are disabled"))
+	}
+	// Require "://" immediately after scheme.
+	if colonIdx + 3 > n || bs[colonIdx + 1] != b'/' || bs[colonIdx + 2] != b'/' {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL must use '://' authority syntax"))
+	}
+	let authStart = colonIdx + 3
+	var authEnd = n
+	i = authStart
+	for i < n {
+		let b = bs[i]
+		if b == b'/' || b == b'?' || b == b'#' {
+			authEnd = i
+			break
+		}
+		if b == b'@' || b == b'%' || b == b'\\' {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL authority must not contain userinfo, '%', or '\\'"))
+		}
+		i += 1
+	}
+	if authEnd <= authStart {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL authority must not be empty"))
+	}
+	// Parse host and optional/required port inside authority.
+	var hostStart = authStart
+	var hostEnd = authEnd
+	var port: I64 = -1
+	var hasPort = false
+	if bs[authStart] == b'[' {
+		var closeIdx: I64 = -1
+		i = authStart + 1
+		for i < authEnd {
+			if bs[i] == b']' {
+				closeIdx = i
+				break
+			}
+			i += 1
+		}
+		if closeIdx < 0 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "unclosed IPv6 host bracket"))
+		}
+		hostEnd = closeIdx + 1
+		if hostEnd < authEnd {
+			if bs[hostEnd] != b':' {
+				return .Err(err.GroveError.New(.InvalidInput, "webview.url", "invalid characters after IPv6 host"))
+			}
+			hasPort = true
+			port = ParsePortSlice(bs, hostEnd + 1, authEnd)
+			if port < 0 {
+				return .Err(err.GroveError.New(.InvalidInput, "webview.url", "invalid URL port"))
+			}
+		}
+	} else {
+		var authColon: I64 = -1
+		i = authStart
+		for i < authEnd {
+			if bs[i] == b':' {
+				if authColon >= 0 {
+					return .Err(err.GroveError.New(.InvalidInput, "webview.url", "unexpected extra ':' in host"))
+				}
+				authColon = i
+			}
+			i += 1
+		}
+		if authColon >= 0 {
+			hostEnd = authColon
+			hasPort = true
+			port = ParsePortSlice(bs, authColon + 1, authEnd)
+			if port < 0 {
+				return .Err(err.GroveError.New(.InvalidInput, "webview.url", "invalid URL port"))
+			}
+		}
+	}
+	if hostEnd <= hostStart {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL host must not be empty"))
+	}
+	if isHttp {
+		let isLoopback = SliceEqualsAsciiLower(bs, hostStart, hostEnd, b"127.0.0.1") || SliceEqualsAsciiLower(bs, hostStart, hostEnd, b"localhost") || SliceEqualsAsciiLower(bs, hostStart, hostEnd, b"[::1]")
+		if !isLoopback {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "http URLs must target loopback (127.0.0.1, localhost, or [::1])"))
+		}
+		if !hasPort || port < 1 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "loopback http URL must include an explicit port"))
+		}
+		return .Ok(.())
+	}
+	// HTTPS remote host validation.
+	if bs[hostStart] == b'[' {
+		if !IsValidBracketedIpv6Host(bs, hostStart, hostEnd - 1) {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "invalid IPv6 host in https URL"))
+		}
+	} else {
+		if !IsValidRemoteHost(bs, hostStart, hostEnd) {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "invalid host in https URL"))
+		}
+	}
+	.Ok(.())
+}
+
+/// Validates and escapes a JavaScript payload for safe embedding at the native `EvalJs` boundary.
+///
+/// Rejects embedded NUL (`\0`) bytes and payloads exceeding `DEFAULT_MAX_SCRIPT_BYTES`.
+/// Escapes `\`, `"`, `'`, `\r`, `\n`, `\t`, `</` (as `<\/`), Unicode line terminators
+/// U+2028/U+2029, and remaining ASCII control bytes (`< 0x20` and `0x7F`).
+/// When no escaping is required, returns `script` directly without allocating.
+pub fun EscapeJsEvalPayload(script: String) -> String ! err.GroveError {
+	let bs = script.Bytes()
+	let n = bs.Len()
+	if n > DEFAULT_MAX_SCRIPT_BYTES {
+		return .Err(err.GroveError.New(.LimitExceeded, "webview.eval_js", "script exceeds maximum allowed size"))
+	}
+	var needsEscape = false
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == 0u8 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.eval_js", "script must not contain NUL bytes"))
+		}
+		if b == b'\\' || b == b'"' || b == b'\'' || b < 0x20u8 || b == 0x7Fu8 {
+			needsEscape = true
+		} else if b == b'<' && i + 1 < n && bs[i + 1] == b'/' {
+			needsEscape = true
+		} else if b == 0xE2u8 && i + 2 < n && bs[i + 1] == 0x80u8 && (bs[i + 2] == 0xA8u8 || bs[i + 2] == 0xA9u8) {
+			needsEscape = true
+		}
+		i += 1
+	}
+	if !needsEscape { return .Ok(script) }
+	let out = List[U8].WithCapacity(n + 16)
+	i = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'\\' {
+			out.Push(b'\\')
+			out.Push(b'\\')
+		} else if b == b'"' {
+			out.Push(b'\\')
+			out.Push(b'"')
+		} else if b == b'\'' {
+			out.Push(b'\\')
+			out.Push(b'\'')
+		} else if b == b'\n' {
+			out.Push(b'\\')
+			out.Push(b'n')
+		} else if b == b'\r' {
+			out.Push(b'\\')
+			out.Push(b'r')
+		} else if b == b'\t' {
+			out.Push(b'\\')
+			out.Push(b't')
+		} else if b == b'<' && i + 1 < n && bs[i + 1] == b'/' {
+			out.Push(b'<')
+			out.Push(b'\\')
+			out.Push(b'/')
+			i += 1
+		} else if b == 0xE2u8 && i + 2 < n && bs[i + 1] == 0x80u8 && (bs[i + 2] == 0xA8u8 || bs[i + 2] == 0xA9u8) {
+			out.Push(b'\\')
+			out.Push(b'u')
+			out.Push(b'2')
+			out.Push(b'0')
+			out.Push(b'2')
+			if bs[i + 2] == 0xA8u8 {
+				out.Push(b'8')
+			} else {
+				out.Push(b'9')
+			}
+			i += 2
+		} else if b < 0x20u8 || b == 0x7Fu8 {
+			out.Push(b'\\')
+			out.Push(b'x')
+			out.Push(HEX_DIGITS[(b >> 4 & 0x0Fu8) as I64])
+			out.Push(HEX_DIGITS[(b & 0x0Fu8) as I64])
+		} else {
+			out.Push(b)
+		}
+		i += 1
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}
+
+/// Validates launch URL, window options, and config into normalized backend initialization args.
+pub fun BuildWindowInitArgs(url: String, opts: desktop.WindowOptions, cfg: WebViewConfig) -> WindowInitArgs ! err.GroveError {
+	try ValidateLaunchUrl(url, cfg.allowHttpsRemote)
+	try ValidateCStringField("title", opts.title, MAX_TITLE_BYTES, false)
+	try ValidateCStringField("userAgent", cfg.userAgent, MAX_USER_AGENT_BYTES, true)
+	if opts.width <= 0 || opts.height <= 0 {
+		return .Err(err.GroveError.New(.InvalidConfig, "webview.open", "window width and height must be > 0"))
+	}
+	if opts.minWidth < 0 || opts.minHeight < 0 {
+		return .Err(err.GroveError.New(.InvalidConfig, "webview.open", "minimum window dimensions must be >= 0"))
+	}
+	.Ok(WindowInitArgs{
+		url: url
+		title: opts.title
+		width: opts.width
+		height: opts.height
+		minWidth: opts.minWidth
+		minHeight: opts.minHeight
+		resizable: opts.resizable
+		allowDevTools: opts.debug || cfg.allowDevTools
+		userAgent: cfg.userAgent
+	})
+}
+
+/// Maps a `dynload.DynError` to a structured `grove.err.GroveError`.
+pub fun MapDynError(op: String, e: dynload.DynError) -> err.GroveError {
+	let kind = match e.kind {
+		.InvalidPath => err.GroveErrorKind.InvalidInput
+		.InvalidSymbol => err.GroveErrorKind.InvalidInput
+		.NoCandidates => err.GroveErrorKind.InvalidConfig
+		.OpenFailed => err.GroveErrorKind.Unsupported
+		.SymbolNotFound => err.GroveErrorKind.Unsupported
+		.Closed => err.GroveErrorKind.Internal
+	}
+	err.GroveError.New(kind, op, e.ToString())
+}
+
+// --- Channel-Backed Driver Lock (C4 / C7) ---
+
+@When(BuildTarget.HAS_THREADS)
+struct DriverLock {
+	ch: Channel[Bool]
+}
+
+@When(BuildTarget.HAS_THREADS)
+def DriverLock {
+	fun New() -> DriverLock {
+		let ch = Channel[Bool].New(1)
+		_ = ch.TrySend(true)
+		DriverLock{ ch: ch }
+	}
+
+	fun Lock(self) {
+		let got = <-self.ch
+		match got {
+			.Some(_) => {}
+			.None => panic "grove-webview driver lock channel closed"
+		}
+	}
+
+	fun Unlock(self) {
+		_ = self.ch.TrySend(true)
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS)
+struct DriverLock {
+	dummy: Bool
+}
+
+@When(!BuildTarget.HAS_THREADS)
+def DriverLock {
+	fun New() -> DriverLock {
+		DriverLock{ dummy: false }
+	}
+
+	fun Lock(self) {
+	}
+
+	fun Unlock(self) {
+	}
+}
+
+// --- Native C-String Helper ---
+
+let gCStringFallbackLock: dynload.LoaderLock = dynload.LoaderLock.New()
+
+/// Executes `op` with a NUL-terminated copy of `s` (stack buffer fast path for `< 1024` bytes).
+/// Caller MUST validate `s` has no embedded NUL bytes prior to calling.
+fun WithCStringCode(s: String, op: (*U8) -> I32) -> I32 {
+	let n = s.Len()
+	if n < CSTRING_STACK_CAP {
+		var buf: Array[U8, CSTRING_STACK_CAP] = Array.Zero()
+		var i: I64 = 0
+		for i < n {
+			buf[i] = s.ByteAt(i)
+			i += 1
+		}
+		buf[n] = 0u8
+		return unsafe { op(buf.AsPtr()) }
+	}
+	gCStringFallbackLock.With(() => {
+		match sffi.ToCString(s) {
+			.Some(p) => {
+				defer {
+					unsafe alloc.Free(p)
+				}
+				op(p)
+			}
+			.None => -1
+		}
+	})
+}
+
+/// Executes `op` with a NUL-terminated copy of `s`, returning `.None` if allocation fails.
+fun WithCStringPtr(s: String, op: (*U8) -> ?*ffi.CVoid) -> ?*ffi.CVoid {
+	let n = s.Len()
+	if n < CSTRING_STACK_CAP {
+		var buf: Array[U8, CSTRING_STACK_CAP] = Array.Zero()
+		var i: I64 = 0
+		for i < n {
+			buf[i] = s.ByteAt(i)
+			i += 1
+		}
+		buf[n] = 0u8
+		return unsafe { op(buf.AsPtr()) }
+	}
+	gCStringFallbackLock.With(() => {
+		match sffi.ToCString(s) {
+			.Some(p) => {
+				defer {
+					unsafe alloc.Free(p)
+				}
+				op(p)
+			}
+			.None => .None
+		}
+	})
+}
