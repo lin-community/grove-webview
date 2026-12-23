@@ -7,9 +7,9 @@ Thin cross-platform native WebView **FFI plugin** for [`grove.desktop`](https://
 ## Features
 
 - **Native OS WebView Probing & Loading (`dynload@0.1.2`)**:
-  - **Windows**: `WebView2Loader.dll` (`webview2`) via `dynload.SafeRegistry` (with Win32 `user32.dll` symbol lookup).
-  - **macOS**: `libobjc.A.dylib` + `AppKit.framework` / `WebKit.framework` (`wkwebview`, `NSWindow` + `WKWebView`).
-  - **Linux**: `libwebkit2gtk-4.1.so.0` → `libwebkit2gtk-4.0.so.0` + `libgtk-3.so.0` (`webkit2gtk`).
+  - **Windows**: `WebView2Loader.dll` (`webview2`) via `dynload.SafeRegistry`, paired with a minimal C-ABI COM completion-handler vtable (`IUnknown` + `ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler` + `ICoreWebView2CreateCoreWebView2ControllerCompletedHandler`), UTF-16LE `LPCWSTR` encoder, Win32 STA message pump (`PeekMessageA` / `GetMessageA` / `TranslateMessage` / `DispatchMessageA`), `ExecuteScript`, and reverse-order cleanup on every failure path.
+  - **macOS**: `libobjc.A.dylib` + `AppKit.framework` / `WebKit.framework` (`wkwebview`, `NSApplication` + `NSWindow` + `WKWebView`), with `setReleasedWhenClosed: false`, `setContentMinSize:`, GCD main-thread dispatch for off-main-thread `evaluateJavaScript:completionHandler:` / close, and deterministic `stopLoading` → `setContentView: nil` → `orderOut:` → `close` → `release`.
+  - **Linux**: `libwebkit2gtk-4.1.so.0` → `libwebkit2gtk-4.0.so.0` + `libgtk-3.so.0` (`webkit2gtk`), using `gtk_init_check`, `destroy` → safe `gtk_main_quit`, `g_idle_add` dispatch for `webkit_web_view_run_javascript` and clean exit while a GTK main loop is active, and bounded event draining on shutdown.
   - **Candidate Order**: explicit `WebViewConfig.explicitLibraryPath` → `GROVE_WEBVIEW_LIB` env var → deduplicated OS defaults.
   - **Graceful Degradation**: missing runtimes return `RuntimeStatus{ available: false; backend: "unsupported"; ... }` and `GroveErrorKind.Unsupported` (zero panic).
 - **Security Invariants**:
@@ -27,7 +27,7 @@ Thin cross-platform native WebView **FFI plugin** for [`grove.desktop`](https://
 ```toml
 [dependencies]
 "lin-community/grove" = ">=0.3.3"
-grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.1.0" }
+grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.2.0" }
 ```
 
 ```lin
@@ -92,10 +92,10 @@ Measured with `lin bench . --samples 5 --time 200ms` on **Lin 0.20.2 (`aarch64-m
 
 | Benchmark | Median | +/- | Mean | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchValidateLaunchUrl` | 1.4 µs | 8.4% | 1.5 µs | 0 B | 0 |
-| `BenchResolveWebViewCandidates` | 3.9 µs | 16.6% | 4.2 µs | 193 B | 4 |
-| `BenchBuildWindowInitArgs` | 1.8 µs | 8.8% | 1.8 µs | 0 B | 0 |
-| `BenchEscapeJsEvalPayload` | 3.1 µs | 6.2% | 3.2 µs | 121 B | 2 |
+| `BenchValidateLaunchUrl` | 1.0 µs | 2.3% | 1.0 µs | 0 B | 0 |
+| `BenchResolveWebViewCandidates` | 3.2 µs | 9.6% | 3.4 µs | 192 B | 4 |
+| `BenchBuildWindowInitArgs` | 1.5 µs | 1.5% | 1.5 µs | 0 B | 0 |
+| `BenchEscapeJsEvalPayload` | 2.9 µs | 2.2% | 2.9 µs | 120 B | 2 |
 
 ## Testing (Headless 2-OS CI)
 
@@ -112,8 +112,8 @@ lin test --no-cache --race -v .   # Linux/macOS
 ## Known Limitations
 
 - **FFI Plugin Boundary**: Because this package loads OS WebView shared libraries via `dynload` and `std.ffi`, it is **not** a `[pure]` package and does not run native WebViews on `wasm32` / `js` / `bare` targets (those targets compile cleanly via `backend_stub.lin` and report `available: false` / `.Unsupported`).
-- **Windows WebView2 Host Pump**: `backend_windows.lin` dynamically loads `WebView2Loader.dll` and resolves Win32 symbols for `ProbeRuntime()`, but creating a live WebView2 controller requires a Win32 COM completion-handler vtable and STA message-loop pump that is not yet wired in `0.1.0`; `Open` / `EvalJs` return `GroveErrorKind.Unsupported` cleanly instead of crashing.
-- **Native Event Loops & Headless CI**: `backend_macos.lin` (`WKWebView`) and `backend_linux.lin` (`WebKit2GTK` + `GTK3`) construct native windows and evaluate JS without external C glue, using `gtk_init_check` on Linux so headless environments without `DISPLAY` fail cleanly. Live GUI event-loop pumping (`NSApplication` / `gtk_main`) and interactive window tests are not executed in headless 2-OS CI.
+- **Windows WebView2 COM Host & STA Pump (`0.2.0`)**: `backend_windows_com.lin` + `backend_windows_win32.lin` + `backend_windows.lin` implement a C-ABI `IUnknown` + WebView2 completion-handler vtable, UTF-16LE `LPCWSTR` encoder, Win32 STA message pump, `ExecuteScript`, and reverse-order cleanup on every failure path. Automated tests verify COM vtable ABI layout, `QueryInterface`/`AddRef`/`Release` refcounting, `Invoke` dispatch, error-path cleanup order, and UTF-16LE encoding headlessly; interactive GUI smoke testing with the Evergreen WebView2 Runtime is recommended on a real Windows desktop.
+- **macOS / Linux Lifecycle & Headless CI**: `backend_macos.lin` (`NSApplication` + `NSWindow` + `WKWebView` with GCD main-thread dispatch and deterministic `Close()` release) and `backend_linux.lin` (`WebKit2GTK` + `GTK3` with `gtk_init_check`, `destroy` → safe `gtk_main_quit`, and `g_idle_add` JS/close dispatch) compile and probe cleanly without opening OS windows. Automated 2-OS CI runs 100% headless (no Xvfb, no `DISPLAY`, zero windows opened); run a manual GUI smoke test on target desktops to verify interactive rendering and event loops.
 - **Explicit Port for Loopback HTTP**: `ValidateLaunchUrl` requires an explicit port (`1..65535`) on loopback `http://` URLs (matching `grove.desktop`'s `127.0.0.1:0` server).
 - **No Dialog/Tray Duplication**: Pair with `lin-community/dialogs@0.1.1` for native file pickers, message dialogs, notifications, and system trays.
 

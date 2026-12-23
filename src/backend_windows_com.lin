@@ -1,0 +1,397 @@
+//! Platform-independent Windows WebView2 C-ABI COM vtable, GUID, and refcounting primitives.
+//!
+//! Kept free of Win32 DLL calls so all COM ABI invariants, `IUnknown` refcounting,
+//! and completion-handler `ffi.CFunc` dispatch execute deterministically in headless CI.
+
+import core.atomic
+import core.ffi
+import std.alloc
+
+// --- COM / Win32 Constants ---
+
+pub const COM_S_OK: I32 = 0
+pub const COM_S_FALSE: I32 = 1
+pub const COM_E_NOINTERFACE: I32 = -2147467262 // 0x80004002
+pub const COM_E_POINTER: I32 = -2147467261 // 0x80004003
+pub const COM_E_FAIL: I32 = -2147467259 // 0x80004005
+pub const COM_RPC_E_CHANGED_MODE: I32 = -2147417850 // 0x80010106
+pub const COM_COINIT_APARTMENTTHREADED: U32 = 2u32
+
+pub const COM_HANDLER_ENV: I32 = 1
+pub const COM_HANDLER_CTRL: I32 = 2
+
+// --- Verified WebView2 COM Vtable Slot Indices ---
+
+pub const COM_SLOT_QUERY_INTERFACE: I64 = 0
+pub const COM_SLOT_ADD_REF: I64 = 1
+pub const COM_SLOT_RELEASE: I64 = 2
+pub const COM_SLOT_HANDLER_INVOKE: I64 = 3
+
+pub const WV2_ENV_CREATE_CONTROLLER_SLOT: I64 = 3
+
+pub const WV2_CTRL_PUT_IS_VISIBLE_SLOT: I64 = 4
+pub const WV2_CTRL_PUT_BOUNDS_SLOT: I64 = 6
+pub const WV2_CTRL_CLOSE_SLOT: I64 = 24
+pub const WV2_CTRL_GET_CORE_WEBVIEW2_SLOT: I64 = 25
+
+pub const WV2_CORE_GET_SETTINGS_SLOT: I64 = 3
+pub const WV2_CORE_NAVIGATE_SLOT: I64 = 5
+pub const WV2_CORE_EXECUTE_SCRIPT_SLOT: I64 = 29
+
+pub const WV2_SETTINGS_PUT_DEVTOOLS_SLOT: I64 = 12
+
+// --- C-ABI GUID ---
+
+/// 16-byte Windows COM `GUID` / `IID` in exact C-ABI layout.
+@ReprC
+pub struct ComGuid {
+	pub data1: U32
+	pub data2: U16
+	pub data3: U16
+	pub data4: Array[U8, 8]
+}
+
+/// Returns `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
+@NoGC
+pub fun GuidIUnknown() -> ComGuid {
+	ComGuid{
+		data1: 0x00000000u32
+		data2: 0x0000u16
+		data3: 0x0000u16
+		data4: [0xC0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x46u8]
+	}
+}
+
+/// Returns `IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler`
+/// (`{4E8A3389-C9D8-4BD2-B6B5-124FEE6CC14D}`).
+@NoGC
+pub fun GuidEnvCompletedHandler() -> ComGuid {
+	ComGuid{
+		data1: 0x4E8A3389u32
+		data2: 0xC9D8u16
+		data3: 0x4BD2u16
+		data4: [0xB6u8, 0xB5u8, 0x12u8, 0x4Fu8, 0xEEu8, 0x6Cu8, 0xC1u8, 0x4Du8]
+	}
+}
+
+/// Returns `IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler`
+/// (`{6C4819F3-C9B7-4260-8127-C9F5BDE7F68C}`).
+@NoGC
+pub fun GuidControllerCompletedHandler() -> ComGuid {
+	ComGuid{
+		data1: 0x6C4819F3u32
+		data2: 0xC9B7u16
+		data3: 0x4260u16
+		data4: [0x81u8, 0x27u8, 0xC9u8, 0xF5u8, 0xBDu8, 0xE7u8, 0xF6u8, 0x8Cu8]
+	}
+}
+
+/// Returns `true` if `hr` indicates COM success (`hr >= 0`).
+@NoGC
+pub fun ComSucceeded(hr: I32) -> Bool {
+	hr >= 0
+}
+
+/// Compares two `ComGuid` values for byte-for-byte equality.
+@NoGC
+pub fun ComGuidEqual(a: ComGuid, b: ComGuid) -> Bool {
+	if a.data1 != b.data1 || a.data2 != b.data2 || a.data3 != b.data3 {
+		return false
+	}
+	var i: I64 = 0
+	for i < 8 {
+		if a.data4[i] != b.data4[i] { return false }
+		i += 1
+	}
+	true
+}
+
+// --- C-ABI COM Vtable Helpers ---
+
+/// Reads function pointer slot `slotIndex` from a COM object's vtable.
+/// Returns `.None` if `comObj`, its vtable pointer, or the slot entry is null.
+@NoGC
+pub unsafe fun ComGetVtblSlot(comObj: ?*ffi.CVoid, slotIndex: I64) -> ?*ffi.CVoid {
+	if slotIndex < 0 { return .None }
+	let objPtr = match comObj {
+		.Some(p) => p
+		.None => return .None
+	}
+	unsafe {
+		let vtblAddr = *(objPtr as *USize)
+		if vtblAddr == 0 as USize { return .None }
+		let slotPtr = vtblAddr as *USize + slotIndex
+		let fnAddr = *slotPtr
+		if fnAddr == 0 as USize { return .None }
+		.Some(fnAddr as *ffi.CVoid)
+	}
+}
+
+/// Calls `IUnknown::AddRef` safely on `comObj` (returns `0` on null object/vtable).
+@NoGC
+pub unsafe fun ComSafeAddRef(comObj: ?*ffi.CVoid) -> U32 {
+	let objPtr = match comObj {
+		.Some(p) => p
+		.None => return 0u32
+	}
+	unsafe {
+		let fnPtr = match ComGetVtblSlot(comObj, COM_SLOT_ADD_REF) {
+			.Some(f) => f
+			.None => return 0u32
+		}
+		let addRefFn = fnPtr as ffi.CFunc[(*ffi.CVoid) -> U32]
+		addRefFn.Call(objPtr)
+	}
+}
+
+/// Calls `IUnknown::Release` safely on `comObj` (returns `0` on null object/vtable).
+@NoGC
+pub unsafe fun ComSafeRelease(comObj: ?*ffi.CVoid) -> U32 {
+	let objPtr = match comObj {
+		.Some(p) => p
+		.None => return 0u32
+	}
+	unsafe {
+		let fnPtr = match ComGetVtblSlot(comObj, COM_SLOT_RELEASE) {
+			.Some(f) => f
+			.None => return 0u32
+		}
+		let releaseFn = fnPtr as ffi.CFunc[(*ffi.CVoid) -> U32]
+		releaseFn.Call(objPtr)
+	}
+}
+
+// --- C-ABI Completion Handler Vtable & Object ---
+
+/// C-ABI vtable matching both `IUnknown` (slots 0..2) and WebView2 completion handlers (slot 3).
+@ReprC
+pub struct ComHandlerVtbl {
+	pub queryInterface: ffi.CFunc[(?*ffi.CVoid, ?*ComGuid, ?*?*ffi.CVoid) -> I32]
+	pub addRef: ffi.CFunc[(?*ffi.CVoid) -> U32]
+	pub release: ffi.CFunc[(?*ffi.CVoid) -> U32]
+	pub invoke: ffi.CFunc[(?*ffi.CVoid, I32, ?*ffi.CVoid) -> I32]
+}
+
+/// Unmanaged COM completion-handler object whose first field (`vtbl`) is strictly at offset 0.
+@ReprC
+pub struct ComHandlerObject {
+	pub vtbl: *ComHandlerVtbl
+	pub refCount: I32
+	pub kind: I32
+	pub done: I32
+	pub resultHr: I32
+	pub ownsOutPtr: I32
+	pub outPtr: ?*ffi.CVoid
+	pub freeCtx: ?*ffi.CVoid
+	pub onFree: ?ffi.CFunc[(?*ffi.CVoid) -> Unit]
+}
+
+// Process-wide atomic guard serializing COM handler refcount transitions without requiring
+// OS-specific Interlocked* symbols (safe across macOS/Linux/Windows tests and Win32 STA).
+let gComRefLock: atomic.Bool = atomic.Bool.New(false)
+
+@NoGC
+fun AcquireComRefGuard() {
+	for !gComRefLock.CompareExchange(false, true) {
+		// Short spin exclusively around a 2-instruction integer increment/decrement.
+	}
+}
+
+@NoGC
+fun ReleaseComRefGuard() {
+	gComRefLock.Store(false)
+}
+
+@NoGC
+fun ComHandlerMatchesIid(kind: I32, iid: ComGuid) -> Bool {
+	if ComGuidEqual(iid, GuidIUnknown()) { return true }
+	if kind == COM_HANDLER_ENV {
+		return ComGuidEqual(iid, GuidEnvCompletedHandler())
+	}
+	if kind == COM_HANDLER_CTRL {
+		return ComGuidEqual(iid, GuidControllerCompletedHandler())
+	}
+	false
+}
+
+/// `IUnknown::QueryInterface` implementation for `ComHandlerObject`.
+@NoGC
+pub fun ComHandlerQueryInterface(selfPtr: ?*ffi.CVoid, riid: ?*ComGuid, ppvObject: ?*?*ffi.CVoid) -> I32 {
+	let outSlot = match ppvObject {
+		.Some(p) => p
+		.None => return COM_E_POINTER
+	}
+	unsafe {
+		*outSlot = .None
+	}
+	let rawSelf = match selfPtr {
+		.Some(p) => p
+		.None => return COM_E_POINTER
+	}
+	let iidPtr = match riid {
+		.Some(p) => p
+		.None => return COM_E_POINTER
+	}
+	unsafe {
+		let obj = rawSelf as *ComHandlerObject
+		let iid = *iidPtr
+		if !ComHandlerMatchesIid((*obj).kind, iid) { return COM_E_NOINTERFACE }
+		_ = ComHandlerAddRef(selfPtr)
+		*outSlot = selfPtr
+		COM_S_OK
+	}
+}
+
+/// `IUnknown::AddRef` implementation for `ComHandlerObject`.
+@NoGC
+pub fun ComHandlerAddRef(selfPtr: ?*ffi.CVoid) -> U32 {
+	let rawSelf = match selfPtr {
+		.Some(p) => p
+		.None => return 0u32
+	}
+	unsafe {
+		let obj = rawSelf as *ComHandlerObject
+		AcquireComRefGuard()
+		let next = (*obj).refCount + 1
+		(*obj).refCount = next
+		ReleaseComRefGuard()
+		next as U32
+	}
+}
+
+/// `IUnknown::Release` implementation for `ComHandlerObject`.
+/// Releases any retained `outPtr` and frees the unmanaged object when the refcount reaches `0`.
+@NoGC
+pub fun ComHandlerRelease(selfPtr: ?*ffi.CVoid) -> U32 {
+	let rawSelf = match selfPtr {
+		.Some(p) => p
+		.None => return 0u32
+	}
+	unsafe {
+		let obj = rawSelf as *ComHandlerObject
+		AcquireComRefGuard()
+		if (*obj).refCount <= 0 {
+			ReleaseComRefGuard()
+			return 0u32
+		}
+		let next = (*obj).refCount - 1
+		(*obj).refCount = next
+		ReleaseComRefGuard()
+		if next == 0 {
+			let retained = (*obj).outPtr
+			let owns = (*obj).ownsOutPtr != 0
+			let freeCtx = (*obj).freeCtx
+			let onFree = (*obj).onFree
+			(*obj).outPtr = .None
+			(*obj).ownsOutPtr = 0
+			if owns {
+				_ = ComSafeRelease(retained)
+			}
+			alloc.Free(obj)
+			if let .Some(cb) = onFree {
+				cb.Call(freeCtx)
+			}
+		}
+		next as U32
+	}
+}
+
+/// `Invoke(HRESULT, IUnknown*)` implementation for both environment and controller handlers.
+@NoGC
+pub fun ComHandlerInvoke(selfPtr: ?*ffi.CVoid, errorCode: I32, createdObj: ?*ffi.CVoid) -> I32 {
+	let rawSelf = match selfPtr {
+		.Some(p) => p
+		.None => return COM_E_POINTER
+	}
+	unsafe {
+		let obj = rawSelf as *ComHandlerObject
+		(*obj).resultHr = errorCode
+		if ComSucceeded(errorCode) {
+			if let .Some(created) = createdObj {
+				// Release any previous retained pointer defensively if invoked twice.
+				if (*obj).ownsOutPtr != 0 {
+					_ = ComSafeRelease((*obj).outPtr)
+				}
+				_ = ComSafeAddRef(.Some(created))
+				(*obj).outPtr = .Some(created)
+				(*obj).ownsOutPtr = 1
+			}
+		}
+		(*obj).done = 1
+		COM_S_OK
+	}
+}
+
+/// Lazily initializes an unmanaged static vtable shared by all `ComHandlerObject` instances.
+let gComHandlerVtblInit: atomic.I64 = atomic.I64.New(0)
+let gComHandlerVtblAddr: atomic.U64 = atomic.U64.New(0)
+
+@NoGC
+pub fun GetComHandlerVtbl() -> ?*ComHandlerVtbl {
+	let cached = gComHandlerVtblAddr.Load()
+	if cached != 0u64 { return .Some(cached as USize as *ComHandlerVtbl) }
+	if gComHandlerVtblInit.CompareExchange(0, 1) {
+		let vtblPtr = match unsafe alloc.TryAlloc[ComHandlerVtbl](1) {
+			.Some(p) => p
+			.None => {
+				gComHandlerVtblInit.Store(0)
+				return .None
+			}
+		}
+		unsafe {
+			*vtblPtr = ComHandlerVtbl{
+				queryInterface: ffi.CFunc[(?*ffi.CVoid, ?*ComGuid, ?*?*ffi.CVoid) -> I32].Of(ComHandlerQueryInterface)
+				addRef: ffi.CFunc[(?*ffi.CVoid) -> U32].Of(ComHandlerAddRef)
+				release: ffi.CFunc[(?*ffi.CVoid) -> U32].Of(ComHandlerRelease)
+				invoke: ffi.CFunc[(?*ffi.CVoid, I32, ?*ffi.CVoid) -> I32].Of(ComHandlerInvoke)
+			}
+		}
+		gComHandlerVtblAddr.Store(vtblPtr as USize as U64)
+		gComHandlerVtblInit.Store(2)
+		return .Some(vtblPtr)
+	}
+	for gComHandlerVtblInit.Load() == 1 {
+	}
+	let ready = gComHandlerVtblAddr.Load()
+	if ready == 0u64 { return .None }
+	.Some(ready as USize as *ComHandlerVtbl)
+}
+
+/// Allocates a new unmanaged `ComHandlerObject` with initial `refCount = 1`.
+@NoGC
+pub fun AllocComHandler(kind: I32, freeCtx: ?*ffi.CVoid, onFree: ?ffi.CFunc[(?*ffi.CVoid) -> Unit]) -> ?*ComHandlerObject {
+	let vtbl = match GetComHandlerVtbl() {
+		.Some(v) => v
+		.None => return .None
+	}
+	let obj = match unsafe alloc.TryAlloc[ComHandlerObject](1) {
+		.Some(p) => p
+		.None => return .None
+	}
+	unsafe {
+		*obj = ComHandlerObject{
+			vtbl: vtbl
+			refCount: 1
+			kind: kind
+			done: 0
+			resultHr: COM_E_FAIL
+			ownsOutPtr: 0
+			outPtr: .None
+			freeCtx: freeCtx
+			onFree: onFree
+		}
+	}
+	.Some(obj)
+}
+
+/// Transfers ownership of a completed handler's retained `outPtr` to the caller (clearing `ownsOutPtr`
+/// so releasing the handler does not release the caller's pointer).
+@NoGC
+pub unsafe fun ComHandlerTakeOutPtr(obj: *ComHandlerObject) -> ?*ffi.CVoid {
+	unsafe {
+		let p = (*obj).outPtr
+		(*obj).outPtr = .None
+		(*obj).ownsOutPtr = 0
+		p
+	}
+}

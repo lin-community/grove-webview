@@ -5,13 +5,47 @@
 import core.ffi
 import dynload
 import grove.err
+import std.alloc
+
+// NSApplicationActivationPolicyRegular = 0
+const NS_APP_POLICY_REGULAR: I64 = 0
+
+// NSWindowStyleMask: Titled(1) | Closable(2) | Miniaturizable(4) | Resizable(8)
+const NS_WINDOW_STYLE_FIXED: U64 = 7u64
+const NS_WINDOW_STYLE_RESIZABLE: U64 = 15u64
+const NS_BACKING_BUFFERED: U64 = 2u64
 
 struct ObjcApi {
 	path: String
 	objcGetClass: dynload.DynSymbol
 	selRegisterName: dynload.DynSymbol
 	objcMsgSend: dynload.DynSymbol
+	dispatchAsyncF: ?dynload.DynSymbol
+	dispatchMainQueue: ?*ffi.CVoid
 	webkitPath: String
+}
+
+@ReprC
+struct MacEvalTask {
+	view: *ffi.CVoid
+	nsScript: *ffi.CVoid
+	msgEvalAddr: USize
+	msgVoid0Addr: USize
+	selEval: *ffi.CVoid
+	selRelease: ?*ffi.CVoid
+}
+
+@ReprC
+struct MacCloseTask {
+	window: ?*ffi.CVoid
+	webView: ?*ffi.CVoid
+	msgVoid0Addr: USize
+	msgVoid1Addr: USize
+	selStopLoading: ?*ffi.CVoid
+	selSetContent: ?*ffi.CVoid
+	selOrderOut: ?*ffi.CVoid
+	selClose: ?*ffi.CVoid
+	selRelease: ?*ffi.CVoid
 }
 
 let gMacRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
@@ -56,6 +90,109 @@ fun MakeNSString(api: ObjcApi, text: String) -> ?*ffi.CVoid {
 	WithCStringPtr(text, (ctext) => unsafe { msg.Call(cls, sel, ctext) })
 }
 
+fun IsOnMacMainThread(api: ObjcApi) -> Bool {
+	let nsThreadCls = match LookupObjcClass(api.objcGetClass, "NSThread") {
+		.Some(c) => c
+		.None => return true
+	}
+	let selIsMain = match RegisterObjcSel(api.selRegisterName, "isMainThread") {
+		.Some(s) => s
+		.None => return true
+	}
+	let msgBool = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> U8]()
+	unsafe {
+		msgBool.Call(nsThreadCls, selIsMain) != 0u8
+	}
+}
+
+fun ReleaseObjcObject(api: ObjcApi, obj: ?*ffi.CVoid) {
+	let target = match obj {
+		.Some(p) => p
+		.None => return
+	}
+	if let .Some(selRelease) = RegisterObjcSel(api.selRegisterName, "release") {
+		let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+		unsafe {
+			msgVoid0.Call(target, selRelease)
+		}
+	}
+}
+
+fun RetainObjcObject(api: ObjcApi, obj: ?*ffi.CVoid) {
+	let target = match obj {
+		.Some(p) => p
+		.None => return
+	}
+	if let .Some(selRetain) = RegisterObjcSel(api.selRegisterName, "retain") {
+		let msgRetain = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+		_ = unsafe { msgRetain.Call(target, selRetain) }
+	}
+}
+
+@NoGC
+fun MacEvalDispatchCallback(ctx: ?*ffi.CVoid) {
+	let raw = match ctx {
+		.Some(p) => p
+		.None => return
+	}
+	unsafe {
+		let task = raw as *MacEvalTask
+		let msgEval = (*task).msgEvalAddr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]
+		msgEval.Call((*task).view, (*task).selEval, (*task).nsScript, .None)
+		if let .Some(selRel) = (*task).selRelease {
+			let msgVoid0 = (*task).msgVoid0Addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]
+			msgVoid0.Call((*task).nsScript, selRel)
+			msgVoid0.Call((*task).view, selRel)
+		}
+		alloc.Free(task)
+	}
+}
+
+@NoGC
+fun MacPerformClose(task: *MacCloseTask) {
+	unsafe {
+		let msgVoid0 = (*task).msgVoid0Addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]
+		let msgVoid1 = (*task).msgVoid1Addr as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]
+		if let .Some(view) = (*task).webView {
+			if let .Some(selStop) = (*task).selStopLoading {
+				msgVoid0.Call(view, selStop)
+			}
+		}
+		if let .Some(win) = (*task).window {
+			if let .Some(selContent) = (*task).selSetContent {
+				msgVoid1.Call(win, selContent, .None)
+			}
+			if let .Some(selOut) = (*task).selOrderOut {
+				msgVoid1.Call(win, selOut, .None)
+			}
+			if let .Some(selClose) = (*task).selClose {
+				msgVoid0.Call(win, selClose)
+			}
+		}
+		if let .Some(selRel) = (*task).selRelease {
+			if let .Some(view) = (*task).webView {
+				msgVoid0.Call(view, selRel)
+			}
+			if let .Some(win) = (*task).window {
+				msgVoid0.Call(win, selRel)
+			}
+		}
+	}
+}
+
+@NoGC
+fun MacCloseDispatchCallback(ctx: ?*ffi.CVoid) {
+	let raw = match ctx {
+		.Some(p) => p
+		.None => return
+	}
+	unsafe {
+		let task = raw as *MacCloseTask
+		MacPerformClose(task)
+		alloc.Free(task)
+	}
+}
+
 fun ResolveMacApi(handle: dynload.DynHandle, path: String) -> ObjcApi ! dynload.DynError {
 	let getClassSym = try dynload.Sym(handle, "objc_getClass")
 	let selSym = try dynload.Sym(handle, "sel_registerName")
@@ -86,6 +223,17 @@ fun ResolveMacApi(handle: dynload.DynHandle, path: String) -> ObjcApi ! dynload.
 	if webkitPath.Len() == 0 {
 		return .Err(dynload.DynError.New(.OpenFailed, "unable to open WebKit framework"))
 	}
+	// Resolve optional GCD main-queue dispatch helpers without instantiating any UI objects.
+	var dispatchFn: ?dynload.DynSymbol = .None
+	var mainQPtr: ?*ffi.CVoid = .None
+	if let .Ok(sysLib) = dynload.Open("/usr/lib/libSystem.B.dylib") {
+		if let .Ok(symFn) = dynload.Sym(sysLib, "dispatch_async_f") {
+			dispatchFn = .Some(symFn)
+		}
+		if let .Ok(symQ) = dynload.Sym(sysLib, "_dispatch_main_q") {
+			mainQPtr = .Some(symQ.Raw())
+		}
+	}
 	// Verify required Objective-C classes exist without instantiating NSApplication or NSWindow.
 	if LookupObjcClass(getClassSym, "NSWindow") == .None {
 		return .Err(dynload.DynError.New(.SymbolNotFound, "missing Objective-C class 'NSWindow'"))
@@ -98,6 +246,8 @@ fun ResolveMacApi(handle: dynload.DynHandle, path: String) -> ObjcApi ! dynload.
 		objcGetClass: getClassSym
 		selRegisterName: selSym
 		objcMsgSend: msgSym
+		dispatchAsyncF: dispatchFn
+		dispatchMainQueue: mainQPtr
 		webkitPath: webkitPath
 	})
 }
@@ -132,15 +282,45 @@ fun PlatformProbeRuntime(cfg: WebViewConfig) -> RuntimeStatus {
 	}
 }
 
+fun EnsureNSApplicationReady(api: ObjcApi) {
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgI64 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, I64) -> Bool]()
+	let msgBool = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, Bool) -> Unit]()
+	let nsAppCls = match LookupObjcClass(api.objcGetClass, "NSApplication") {
+		.Some(c) => c
+		.None => return
+	}
+	let selShared = match RegisterObjcSel(api.selRegisterName, "sharedApplication") {
+		.Some(s) => s
+		.None => return
+	}
+	let app = match unsafe { msg0.Call(nsAppCls, selShared) } {
+		.Some(a) => a
+		.None => return
+	}
+	if let .Some(selPolicy) = RegisterObjcSel(api.selRegisterName, "setActivationPolicy:") {
+		_ = unsafe { msgI64.Call(app, selPolicy, NS_APP_POLICY_REGULAR) }
+	}
+	if let .Some(selActivate) = RegisterObjcSel(api.selRegisterName, "activateIgnoringOtherApps:") {
+		unsafe {
+			msgBool.Call(app, selActivate, true)
+		}
+	}
+}
+
 fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHandles ! err.GroveError {
 	let api = match LoadMacApi(cfg) {
 		.Ok(a) => a
 		.Err(e) => return .Err(MapDynError("webview.macos.open", e))
 	}
+	EnsureNSApplicationReady(api)
+
 	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
 	let msg1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
-	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
 	let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	let msgVoidBool = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, Bool) -> Unit]()
+	let msgVoidSize = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64, F64) -> Unit]()
 	let msgInitWin = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64, F64, F64, F64, U64, U64, Bool) -> ?*ffi.CVoid]()
 
 	let nsWindowCls = match LookupObjcClass(api.objcGetClass, "NSWindow") {
@@ -200,16 +380,30 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel makeKeyAndOrderFront:"))
 	}
 
-	// NSWindowStyleMask: Titled(1) | Closable(2) | Miniaturizable(4) | Resizable(8)
-	let styleMask: U64 = if args.resizable { 15u64 } else { 7u64 }
+	let styleMask: U64 = if args.resizable { NS_WINDOW_STYLE_RESIZABLE } else { NS_WINDOW_STYLE_FIXED }
 	let winAlloc = match unsafe { msg0.Call(nsWindowCls, selAlloc) } {
 		.Some(p) => p
 		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "NSWindow alloc returned nil"))
 	}
-	// NSBackingStoreBuffered = 2
-	let window = match unsafe { msgInitWin.Call(winAlloc, selInitWin, 0.0, 0.0, args.width as F64, args.height as F64, styleMask, 2u64, false) } {
+	let window = match unsafe { msgInitWin.Call(winAlloc, selInitWin, 0.0, 0.0, args.width as F64, args.height as F64, styleMask, NS_BACKING_BUFFERED, false) } {
 		.Some(w) => w
-		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "NSWindow init returned nil"))
+		.None => {
+			ReleaseObjcObject(api, .Some(winAlloc))
+			return .Err(err.GroveError.New(.Internal, "webview.macos.open", "NSWindow init returned nil"))
+		}
+	}
+	// Disable automatic AppKit release-on-close so `PlatformCloseWindow` owns deterministic release.
+	if let .Some(selRelOnClose) = RegisterObjcSel(api.selRegisterName, "setReleasedWhenClosed:") {
+		unsafe {
+			msgVoidBool.Call(window, selRelOnClose, false)
+		}
+	}
+	if args.minWidth > 0 || args.minHeight > 0 {
+		if let .Some(selMinSize) = RegisterObjcSel(api.selRegisterName, "setContentMinSize:") {
+			unsafe {
+				msgVoidSize.Call(window, selMinSize, args.minWidth as F64, args.minHeight as F64)
+			}
+		}
 	}
 	if let .Some(nsTitle) = MakeNSString(api, args.title) {
 		unsafe {
@@ -218,11 +412,18 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	}
 	let wkAlloc = match unsafe { msg0.Call(wkCls, selAlloc) } {
 		.Some(p) => p
-		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "WKWebView alloc returned nil"))
+		.None => {
+			ReleaseObjcObject(api, .Some(window))
+			return .Err(err.GroveError.New(.Internal, "webview.macos.open", "WKWebView alloc returned nil"))
+		}
 	}
 	let webView = match unsafe { msg0.Call(wkAlloc, selInit) } {
 		.Some(v) => v
-		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "WKWebView init returned nil"))
+		.None => {
+			ReleaseObjcObject(api, .Some(wkAlloc))
+			ReleaseObjcObject(api, .Some(window))
+			return .Err(err.GroveError.New(.Internal, "webview.macos.open", "WKWebView init returned nil"))
+		}
 	}
 	if args.userAgent.Len() > 0 {
 		if let .Some(selUa) = RegisterObjcSel(api.selRegisterName, "setCustomUserAgent:") {
@@ -270,26 +471,84 @@ fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveErro
 		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.eval_js", "failed to create NSString for script"))
 	}
 	let msgEval = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	if IsOnMacMainThread(api) {
+		unsafe {
+			msgEval.Call(view, selEval, nsScript, .None)
+		}
+		return .Ok(.())
+	}
+	let dispatchSym = match api.dispatchAsyncF {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.eval_js", "off-main-thread EvalJs requires dispatch_async_f"))
+	}
+	let mainQ = match api.dispatchMainQueue {
+		.Some(q) => q
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.eval_js", "off-main-thread EvalJs requires _dispatch_main_q"))
+	}
+	let task = match unsafe alloc.TryAlloc[MacEvalTask](1) {
+		.Some(p) => p
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.eval_js", "failed to allocate main-thread eval task"))
+	}
+	RetainObjcObject(api, .Some(view))
+	RetainObjcObject(api, .Some(nsScript))
+	let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
 	unsafe {
-		msgEval.Call(view, selEval, nsScript, .None)
+		*task = MacEvalTask{
+			view: view
+			nsScript: nsScript
+			msgEvalAddr: msgEval.Addr()
+			msgVoid0Addr: msgVoid0.Addr()
+			selEval: selEval
+			selRelease: RegisterObjcSel(api.selRegisterName, "release")
+		}
+	}
+	let dispatchFn = dispatchSym.AsFunc[(*ffi.CVoid, *ffi.CVoid, ffi.CFunc[(?*ffi.CVoid) -> Unit]) -> Unit]()
+	unsafe {
+		dispatchFn.Call(mainQ, task as *ffi.CVoid, ffi.CFunc[(?*ffi.CVoid) -> Unit].Of(MacEvalDispatchCallback))
 	}
 	.Ok(.())
 }
 
 fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
-	_ = webView
-	let win = match window {
-		.Some(w) => w
-		.None => return
-	}
+	if window == .None && webView == .None { return }
 	let api = match GetMacRegistry().Current() {
 		.Some(a) => a
 		.None => return
 	}
-	if let .Some(selClose) = RegisterObjcSel(api.selRegisterName, "close") {
-		let msgClose = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	var taskVal = MacCloseTask{
+		window: window
+		webView: webView
+		msgVoid0Addr: msgVoid0.Addr()
+		msgVoid1Addr: msgVoid1.Addr()
+		selStopLoading: RegisterObjcSel(api.selRegisterName, "stopLoading")
+		selSetContent: RegisterObjcSel(api.selRegisterName, "setContentView:")
+		selOrderOut: RegisterObjcSel(api.selRegisterName, "orderOut:")
+		selClose: RegisterObjcSel(api.selRegisterName, "close")
+		selRelease: RegisterObjcSel(api.selRegisterName, "release")
+	}
+	if IsOnMacMainThread(api) {
 		unsafe {
-			msgClose.Call(win, selClose)
+			MacPerformClose(&taskVal)
 		}
+		return
+	}
+	if let .Some(dispatchSym) = api.dispatchAsyncF {
+		if let .Some(mainQ) = api.dispatchMainQueue {
+			if let .Some(taskPtr) = unsafe alloc.TryAlloc[MacCloseTask](1) {
+				unsafe {
+					*taskPtr = taskVal
+				}
+				let dispatchFn = dispatchSym.AsFunc[(*ffi.CVoid, *ffi.CVoid, ffi.CFunc[(?*ffi.CVoid) -> Unit]) -> Unit]()
+				unsafe {
+					dispatchFn.Call(mainQ, taskPtr as *ffi.CVoid, ffi.CFunc[(?*ffi.CVoid) -> Unit].Of(MacCloseDispatchCallback))
+				}
+				return
+			}
+		}
+	}
+	unsafe {
+		MacPerformClose(&taskVal)
 	}
 }

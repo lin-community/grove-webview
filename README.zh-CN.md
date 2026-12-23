@@ -7,9 +7,9 @@
 ## 特性
 
 - **三平台原生 WebView 动态探测与加载（复用 `dynload@0.1.2`）**：
-  - **Windows**：通过 `dynload.SafeRegistry` 动态加载 `WebView2Loader.dll`（`webview2`），并解析 `user32.dll` 窗口符号。
-  - **macOS**：动态加载 `libobjc.A.dylib` 与 `AppKit.framework` / `WebKit.framework`（`wkwebview`，`NSWindow` + `WKWebView`）。
-  - **Linux**：按顺序探测 `libwebkit2gtk-4.1.so.0` → `libwebkit2gtk-4.0.so.0` 与 `libgtk-3.so.0`（`webkit2gtk`）。
+  - **Windows**：通过 `dynload.SafeRegistry` 动态加载 `WebView2Loader.dll`（`webview2`），并内置最小 C-ABI COM 完成回调虚表（`IUnknown` + `ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler` + `ICoreWebView2CreateCoreWebView2ControllerCompletedHandler`）、UTF-16LE `LPCWSTR` 编码器、Win32 STA 消息泵（`PeekMessageA` / `GetMessageA` / `TranslateMessage` / `DispatchMessageA`）、`ExecuteScript` 与全失败路径逆序资源回收。
+  - **macOS**：动态加载 `libobjc.A.dylib` 与 `AppKit.framework` / `WebKit.framework`（`wkwebview`，`NSApplication` + `NSWindow` + `WKWebView`），启用 `setReleasedWhenClosed: false` 与 `setContentMinSize:`，非主线程 `evaluateJavaScript:completionHandler:` / 关闭经由 GCD 主队列派发，并按 `stopLoading` → `setContentView: nil` → `orderOut:` → `close` → `release` 确定性释放。
+  - **Linux**：按顺序探测 `libwebkit2gtk-4.1.so.0` → `libwebkit2gtk-4.0.so.0` 与 `libgtk-3.so.0`（`webkit2gtk`），使用 `gtk_init_check`、`destroy` 信号安全退出 `gtk_main_quit`，主循环运行期通过 `g_idle_add` 派发 `webkit_web_view_run_javascript` 与窗口销毁，并在关闭时有限次排空待处理事件。
   - **候选路径顺序**：显式 `WebViewConfig.explicitLibraryPath` → 环境变量 `GROVE_WEBVIEW_LIB` → 去重后的平台默认库名。
   - **优雅降级**：缺失运行时返回 `RuntimeStatus{ available: false; backend: "unsupported"; ... }` 与 `GroveErrorKind.Unsupported`，绝不 panic。
 - **安全不变式**：
@@ -27,7 +27,7 @@
 ```toml
 [dependencies]
 "lin-community/grove" = ">=0.3.3"
-grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.1.0" }
+grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.2.0" }
 ```
 
 ```lin
@@ -92,10 +92,10 @@ fun Main() {
 
 | 基准项 | 中位数 (Median) | 波动 (+/-) | 均值 (Mean) | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchValidateLaunchUrl` | 1.4 µs | 8.4% | 1.5 µs | 0 B | 0 |
-| `BenchResolveWebViewCandidates` | 3.9 µs | 16.6% | 4.2 µs | 193 B | 4 |
-| `BenchBuildWindowInitArgs` | 1.8 µs | 8.8% | 1.8 µs | 0 B | 0 |
-| `BenchEscapeJsEvalPayload` | 3.1 µs | 6.2% | 3.2 µs | 121 B | 2 |
+| `BenchValidateLaunchUrl` | 1.0 µs | 2.3% | 1.0 µs | 0 B | 0 |
+| `BenchResolveWebViewCandidates` | 3.2 µs | 9.6% | 3.4 µs | 192 B | 4 |
+| `BenchBuildWindowInitArgs` | 1.5 µs | 1.5% | 1.5 µs | 0 B | 0 |
+| `BenchEscapeJsEvalPayload` | 2.9 µs | 2.2% | 2.9 µs | 120 B | 2 |
 
 ## 测试与无头 2-OS CI
 
@@ -112,8 +112,8 @@ lin test --no-cache --race -v .   # Linux/macOS
 ## 已知限制（Known Limitations）
 
 - **FFI 插件边界**：本包通过 `dynload` 与 `std.ffi` 动态加载系统 WebView 共享库，属于**非 `[pure]` 包**；`wasm32` / `js` / `bare` 等无动态库目标通过 `backend_stub.lin` 安全编译，并返回 `available: false` / `.Unsupported`。
-- **Windows WebView2 宿主消息泵**：`backend_windows.lin` 已实现 `WebView2Loader.dll` 动态加载与符号解析（支持 `ProbeRuntime()`），但创建真实 WebView2 控制器需要 Win32 COM 回调虚表与 STA 消息循环泵，`0.1.0` 尚未接入，调用 `Open` / `EvalJs` 会安全返回 `GroveErrorKind.Unsupported` 而非崩溃。
-- **原生事件循环与无头 CI**：`backend_macos.lin`（`WKWebView`）与 `backend_linux.lin`（`WebKit2GTK` + `GTK3`）直接通过动态符号创建窗口并执行 JS（Linux 使用 `gtk_init_check`，无 `DISPLAY` 时安全返回 `.Unsupported`）；宿主事件循环（`NSApplication` / `gtk_main`）由应用层接管，无头 2-OS CI 不执行真实弹窗测试。
+- **Windows WebView2 COM 宿主与 STA 消息泵（`0.2.0`）**：`backend_windows_com.lin` + `backend_windows_win32.lin` + `backend_windows.lin` 已实现 C-ABI `IUnknown` 与 WebView2 完成回调虚表、UTF-16LE `LPCWSTR` 编码器、Win32 STA 消息泵、`ExecuteScript` 及失败路径逆序资源释放。自动化单测在无头环境下验证了 COM 虚表布局、`QueryInterface`/`AddRef`/`Release` 引用计数、`Invoke` 回调派发、错误清理顺序与 UTF-16LE 编码；交互式渲染建议在安装有 Evergreen WebView2 运行时的真实 Windows 桌面做手动冒烟验证。
+- **macOS / Linux 生命周期与无头 CI**：`backend_macos.lin`（`NSApplication` + `NSWindow` + `WKWebView`，含 GCD 主队列派发与确定性 `Close()` 释放）与 `backend_linux.lin`（`WebKit2GTK` + `GTK3`，含 `gtk_init_check`、`destroy` → 安全 `gtk_main_quit` 及 `g_idle_add` JS/销毁派发）均可无弹窗编译与探测。2-OS 自动化 CI 全程 **100% 无头运行**（无 Xvfb、无 `DISPLAY`、不打开真实窗口）；建议在目标桌面环境执行一次手动 GUI 冒烟验证。
 - **环回 HTTP 需显式端口**：`ValidateLaunchUrl` 要求环回 `http://` URL 必须包含显式端口（`1..65535`，与 `grove.desktop` 默认绑定的 `127.0.0.1:0` 一致）。
 - **不重复实现弹窗与托盘**：原生文件对话框、消息提示、通知与系统托盘请搭配 `lin-community/dialogs@0.1.1` 使用。
 

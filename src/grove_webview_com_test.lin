@@ -1,0 +1,429 @@
+@file:When(BuildTarget.IS_TEST)
+
+import core.ffi
+import std.alloc
+import std.testing
+
+@ReprC
+struct MockComCounters {
+	addRefs: I32
+	releases: I32
+	frees: I32
+}
+
+@ReprC
+struct MockComObj {
+	vtbl: *ComHandlerVtbl
+	counters: *MockComCounters
+}
+
+@NoGC
+fun MockComQueryInterface(selfPtr: ?*ffi.CVoid, riid: ?*ComGuid, ppv: ?*?*ffi.CVoid) -> I32 {
+	_ = selfPtr
+	_ = riid
+	if let .Some(out) = ppv {
+		unsafe {
+			*out = .None
+		}
+	}
+	COM_E_NOINTERFACE
+}
+
+@NoGC
+fun MockComAddRef(selfPtr: ?*ffi.CVoid) -> U32 {
+	let raw = match selfPtr {
+		.Some(p) => p
+		.None => return 0u32
+	}
+	unsafe {
+		let obj = raw as *MockComObj
+		let c = (*obj).counters
+		(*c).addRefs = (*c).addRefs + 1
+		(*c).addRefs as U32
+	}
+}
+
+@NoGC
+fun MockComRelease(selfPtr: ?*ffi.CVoid) -> U32 {
+	let raw = match selfPtr {
+		.Some(p) => p
+		.None => return 0u32
+	}
+	unsafe {
+		let obj = raw as *MockComObj
+		let c = (*obj).counters
+		(*c).releases = (*c).releases + 1
+		0u32
+	}
+}
+
+@NoGC
+fun MockComInvoke(selfPtr: ?*ffi.CVoid, hr: I32, created: ?*ffi.CVoid) -> I32 {
+	_ = selfPtr
+	_ = hr
+	_ = created
+	COM_S_OK
+}
+
+@NoGC
+fun MockOnFreeCallback(ctx: ?*ffi.CVoid) {
+	let raw = match ctx {
+		.Some(p) => p
+		.None => return
+	}
+	unsafe {
+		let c = raw as *MockComCounters
+		(*c).frees = (*c).frees + 1
+	}
+}
+
+@Test
+fun TestComGuidAndVtableAbiLayout(t: ^testing.Test) {
+	let ptrBytes: I64 = if BuildTarget.POINTER_WIDTH < 64 { 4 } else { 8 }
+	t.Equal(SizeOf[ComGuid](), 16)
+	t.Equal(SizeOf[ComHandlerVtbl](), 4 * ptrBytes)
+
+	let unk = GuidIUnknown()
+	let env = GuidEnvCompletedHandler()
+	let ctrl = GuidControllerCompletedHandler()
+	t.Assert(ComGuidEqual(unk, GuidIUnknown()))
+	t.Assert(ComGuidEqual(env, GuidEnvCompletedHandler()))
+	t.Assert(ComGuidEqual(ctrl, GuidControllerCompletedHandler()))
+	t.Assert(!ComGuidEqual(unk, env))
+	t.Assert(!ComGuidEqual(env, ctrl))
+	t.Assert(!ComGuidEqual(unk, ctrl))
+
+	// Verified Microsoft WebView2 vtable slot indices.
+	t.Equal(COM_SLOT_QUERY_INTERFACE, 0)
+	t.Equal(COM_SLOT_ADD_REF, 1)
+	t.Equal(COM_SLOT_RELEASE, 2)
+	t.Equal(COM_SLOT_HANDLER_INVOKE, 3)
+	t.Equal(WV2_ENV_CREATE_CONTROLLER_SLOT, 3)
+	t.Equal(WV2_CTRL_PUT_IS_VISIBLE_SLOT, 4)
+	t.Equal(WV2_CTRL_PUT_BOUNDS_SLOT, 6)
+	t.Equal(WV2_CTRL_CLOSE_SLOT, 24)
+	t.Equal(WV2_CTRL_GET_CORE_WEBVIEW2_SLOT, 25)
+	t.Equal(WV2_CORE_GET_SETTINGS_SLOT, 3)
+	t.Equal(WV2_CORE_NAVIGATE_SLOT, 5)
+	t.Equal(WV2_CORE_EXECUTE_SCRIPT_SLOT, 29)
+	t.Equal(WV2_SETTINGS_PUT_DEVTOOLS_SLOT, 12)
+
+	// Confirm vtable pointer is strictly at offset 0 of ComHandlerObject.
+	let h = match AllocComHandler(COM_HANDLER_ENV, .None, .None) {
+		.Some(p) => p
+		.None => {
+			t.Fail("AllocComHandler failed")
+			return
+		}
+	}
+	unsafe {
+		let firstWord = *(h as *USize)
+		t.Assert(firstWord == (*h).vtbl as USize)
+		t.Assert(ComGetVtblSlot(.Some(h as *ffi.CVoid), COM_SLOT_QUERY_INTERFACE) != .None)
+		t.Assert(ComGetVtblSlot(.Some(h as *ffi.CVoid), COM_SLOT_ADD_REF) != .None)
+		t.Assert(ComGetVtblSlot(.Some(h as *ffi.CVoid), COM_SLOT_RELEASE) != .None)
+		t.Assert(ComGetVtblSlot(.Some(h as *ffi.CVoid), COM_SLOT_HANDLER_INVOKE) != .None)
+		t.Assert(ComGetVtblSlot(.None, 0) == .None)
+		t.Assert(ComGetVtblSlot(.Some(h as *ffi.CVoid), -1) == .None)
+	}
+	t.Equal(ComHandlerRelease(.Some(h as *ffi.CVoid)) as I64, 0)
+}
+
+@Test
+fun TestComHandlerRefcountAndQueryInterface(t: ^testing.Test) {
+	let counters = match unsafe alloc.TryAlloc[MockComCounters](1) {
+		.Some(p) => p
+		.None => {
+			t.Fail("failed to alloc counters")
+			return
+		}
+	}
+	defer {
+		unsafe alloc.Free(counters)
+	}
+	unsafe {
+		*counters = MockComCounters{ addRefs: 0; releases: 0; frees: 0 }
+	}
+	let onFreeCb = ffi.CFunc[(?*ffi.CVoid) -> Unit].Of(MockOnFreeCallback)
+	let h = match AllocComHandler(COM_HANDLER_ENV, .Some(counters as *ffi.CVoid), .Some(onFreeCb)) {
+		.Some(p) => p
+		.None => {
+			t.Fail("AllocComHandler failed")
+			return
+		}
+	}
+	let hVoid = h as *ffi.CVoid
+
+	var unkIid = GuidIUnknown()
+	var envIid = GuidEnvCompletedHandler()
+	var ctrlIid = GuidControllerCompletedHandler()
+	var ppv: ?*ffi.CVoid = .None
+
+	// Null guards return E_POINTER / 0 cleanly without crashing.
+	unsafe {
+		t.Equal(ComHandlerQueryInterface(.None, .Some(&unkIid), .Some(&ppv)), COM_E_POINTER)
+		t.Equal(ComHandlerQueryInterface(.Some(hVoid), .None, .Some(&ppv)), COM_E_POINTER)
+		t.Equal(ComHandlerQueryInterface(.Some(hVoid), .Some(&unkIid), .None), COM_E_POINTER)
+	}
+	t.Equal(ComHandlerAddRef(.None) as I64, 0)
+	t.Equal(ComHandlerRelease(.None) as I64, 0)
+
+	// Dispatch QueryInterface, AddRef, Release through real vtable slots.
+	unsafe {
+		let qiFn = match ComGetVtblSlot(.Some(hVoid), COM_SLOT_QUERY_INTERFACE) {
+			.Some(f) => f as ffi.CFunc[(?*ffi.CVoid, ?*ComGuid, ?*?*ffi.CVoid) -> I32]
+			.None => {
+				t.Fail("missing QueryInterface slot")
+				return
+			}
+		}
+		t.Equal(qiFn.Call(.Some(hVoid), .Some(&unkIid), .Some(&ppv)), COM_S_OK)
+		t.Assert(ppv == .Some(hVoid))
+		t.Equal((*h).refCount, 2)
+
+		ppv = .None
+		t.Equal(qiFn.Call(.Some(hVoid), .Some(&envIid), .Some(&ppv)), COM_S_OK)
+		t.Assert(ppv == .Some(hVoid))
+		t.Equal((*h).refCount, 3)
+
+		// Wrong handler IID returns E_NOINTERFACE and nulls *ppv.
+		t.Equal(qiFn.Call(.Some(hVoid), .Some(&ctrlIid), .Some(&ppv)), COM_E_NOINTERFACE)
+		t.Assert(ppv == .None)
+		t.Equal((*h).refCount, 3)
+
+		t.Equal(ComSafeAddRef(.Some(hVoid)) as I64, 4)
+		t.Equal(ComSafeRelease(.Some(hVoid)) as I64, 3)
+		t.Equal(ComSafeRelease(.Some(hVoid)) as I64, 2)
+		t.Equal(ComSafeRelease(.Some(hVoid)) as I64, 1)
+		t.Equal((*counters).frees, 0)
+		t.Equal(ComSafeRelease(.Some(hVoid)) as I64, 0)
+		t.Equal((*counters).frees, 1)
+	}
+}
+
+@Test
+fun TestComHandlerInvokeAndFailureCleanup(t: ^testing.Test) {
+	let counters = match unsafe alloc.TryAlloc[MockComCounters](1) {
+		.Some(p) => p
+		.None => {
+			t.Fail("alloc counters failed")
+			return
+		}
+	}
+	let mockVtbl = match unsafe alloc.TryAlloc[ComHandlerVtbl](1) {
+		.Some(p) => p
+		.None => {
+			unsafe alloc.Free(counters)
+			t.Fail("alloc mockVtbl failed")
+			return
+		}
+	}
+	let mockObj = match unsafe alloc.TryAlloc[MockComObj](1) {
+		.Some(p) => p
+		.None => {
+			unsafe alloc.Free(mockVtbl)
+			unsafe alloc.Free(counters)
+			t.Fail("alloc mockObj failed")
+			return
+		}
+	}
+	defer {
+		unsafe {
+			alloc.Free(mockObj)
+			alloc.Free(mockVtbl)
+			alloc.Free(counters)
+		}
+	}
+	unsafe {
+		*counters = MockComCounters{ addRefs: 0; releases: 0; frees: 0 }
+		*mockVtbl = ComHandlerVtbl{
+			queryInterface: ffi.CFunc[(?*ffi.CVoid, ?*ComGuid, ?*?*ffi.CVoid) -> I32].Of(MockComQueryInterface)
+			addRef: ffi.CFunc[(?*ffi.CVoid) -> U32].Of(MockComAddRef)
+			release: ffi.CFunc[(?*ffi.CVoid) -> U32].Of(MockComRelease)
+			invoke: ffi.CFunc[(?*ffi.CVoid, I32, ?*ffi.CVoid) -> I32].Of(MockComInvoke)
+		}
+		*mockObj = MockComObj{ vtbl: mockVtbl; counters: counters }
+	}
+
+	// Failure HRESULT must NOT retain/AddRef outPtr.
+	let failH = match AllocComHandler(COM_HANDLER_ENV, .None, .None) {
+		.Some(p) => p
+		.None => {
+			t.Fail("AllocComHandler failed")
+			return
+		}
+	}
+	unsafe {
+		let invokeFn = match ComGetVtblSlot(.Some(failH as *ffi.CVoid), COM_SLOT_HANDLER_INVOKE) {
+			.Some(f) => f as ffi.CFunc[(?*ffi.CVoid, I32, ?*ffi.CVoid) -> I32]
+			.None => {
+				t.Fail("missing Invoke slot")
+				return
+			}
+		}
+		t.Equal(invokeFn.Call(.Some(failH as *ffi.CVoid), COM_E_FAIL, .Some(mockObj as *ffi.CVoid)), COM_S_OK)
+		t.Equal((*failH).done, 1)
+		t.Equal((*failH).resultHr, COM_E_FAIL)
+		t.Assert((*failH).outPtr == .None)
+		t.Equal((*counters).addRefs, 0)
+		t.Equal(ComHandlerRelease(.Some(failH as *ffi.CVoid)) as I64, 0)
+		t.Equal((*counters).releases, 0)
+	}
+
+	// Success HRESULT with null pointer succeeds cleanly without AddRef.
+	let nullH = match AllocComHandler(COM_HANDLER_CTRL, .None, .None) {
+		.Some(p) => p
+		.None => {
+			t.Fail("AllocComHandler failed")
+			return
+		}
+	}
+	unsafe {
+		t.Equal(ComHandlerInvoke(.Some(nullH as *ffi.CVoid), COM_S_OK, .None), COM_S_OK)
+		t.Equal((*nullH).done, 1)
+		t.Assert((*nullH).outPtr == .None)
+		t.Equal((*counters).addRefs, 0)
+		t.Equal(ComHandlerRelease(.Some(nullH as *ffi.CVoid)) as I64, 0)
+	}
+
+	// Success HRESULT retains object; releasing handler WITHOUT TakeOutPtr releases retained ref.
+	let autoRelH = match AllocComHandler(COM_HANDLER_CTRL, .None, .None) {
+		.Some(p) => p
+		.None => {
+			t.Fail("AllocComHandler failed")
+			return
+		}
+	}
+	unsafe {
+		t.Equal(ComHandlerInvoke(.Some(autoRelH as *ffi.CVoid), COM_S_OK, .Some(mockObj as *ffi.CVoid)), COM_S_OK)
+		t.Equal((*counters).addRefs, 1)
+		t.Equal(ComHandlerRelease(.Some(autoRelH as *ffi.CVoid)) as I64, 0)
+		t.Equal((*counters).releases, 1)
+	}
+
+	// TakeOutPtr transfers ownership so handler Release does not drop caller's reference.
+	let takeH = match AllocComHandler(COM_HANDLER_ENV, .None, .None) {
+		.Some(p) => p
+		.None => {
+			t.Fail("AllocComHandler failed")
+			return
+		}
+	}
+	unsafe {
+		t.Equal(ComHandlerInvoke(.Some(takeH as *ffi.CVoid), COM_S_OK, .Some(mockObj as *ffi.CVoid)), COM_S_OK)
+		t.Equal((*counters).addRefs, 2)
+		let taken = ComHandlerTakeOutPtr(takeH)
+		t.Assert(taken == .Some(mockObj as *ffi.CVoid))
+		t.Equal(ComHandlerRelease(.Some(takeH as *ffi.CVoid)) as I64, 0)
+		t.Equal((*counters).releases, 1)
+		_ = ComSafeRelease(taken)
+		t.Equal((*counters).releases, 2)
+	}
+
+	// Verify cleanup plan drains in strict reverse dependency order and is idempotent.
+	var plan = ComCleanupPlan{
+		hasWebView: true
+		hasController: true
+		controllerClosed: false
+		hasEnv: true
+		hasEnvHandler: true
+		hasCtrlHandler: true
+		hasHwnd: true
+		comOwned: true
+	}
+	let actions = plan.DrainActions()
+	t.Equal(actions.Len(), 8)
+	t.Equal(actions[0], "webview.release")
+	t.Equal(actions[1], "controller.close")
+	t.Equal(actions[2], "controller.release")
+	t.Equal(actions[3], "env.release")
+	t.Equal(actions[4], "ctrl_handler.release")
+	t.Equal(actions[5], "env_handler.release")
+	t.Equal(actions[6], "hwnd.destroy")
+	t.Equal(actions[7], "com.uninitialize")
+	t.Equal(plan.DrainActions().Len(), 0)
+}
+
+@Test
+fun TestUtf16LeEncodeAndLifecycleGuards(t: ^testing.Test) {
+	let buf: List[U16] = []
+
+	// Empty string encodes to single NUL terminator.
+	match EncodeUtf16LeInto("", buf) {
+		.Ok(_) => {
+			t.Equal(buf.Len(), 1)
+			t.Equal(buf[0] as I64, 0)
+		}
+		.Err(e) => t.Fail("empty utf16 failed: " + e.ToString())
+	}
+
+	// ASCII.
+	match EncodeUtf16LeInto("Hi", buf) {
+		.Ok(_) => {
+			t.Equal(buf.Len(), 3)
+			t.Equal(buf[0] as I64, 0x48)
+			t.Equal(buf[1] as I64, 0x69)
+			t.Equal(buf[2] as I64, 0)
+		}
+		.Err(e) => t.Fail("ascii utf16 failed: " + e.ToString())
+	}
+
+	// BMP CJK ("中" = U+4E2D, "文" = U+6587).
+	match EncodeUtf16LeInto("中文", buf) {
+		.Ok(_) => {
+			t.Equal(buf.Len(), 3)
+			t.Equal(buf[0] as I64, 0x4E2D)
+			t.Equal(buf[1] as I64, 0x6587)
+			t.Equal(buf[2] as I64, 0)
+		}
+		.Err(e) => t.Fail("cjk utf16 failed: " + e.ToString())
+	}
+
+	// Astral emoji ("😀" = U+1F600 -> surrogate pair 0xD83D, 0xDE00).
+	match EncodeUtf16LeInto("😀", buf) {
+		.Ok(_) => {
+			t.Equal(buf.Len(), 3)
+			t.Equal(buf[0] as I64, 0xD83D)
+			t.Equal(buf[1] as I64, 0xDE00)
+			t.Equal(buf[2] as I64, 0)
+		}
+		.Err(e) => t.Fail("emoji utf16 failed: " + e.ToString())
+	}
+
+	// Embedded NUL rejected cleanly.
+	match EncodeUtf16LeInto(StringWithNul("a", "b"), buf) {
+		.Ok(_) => t.Fail("NUL in UTF-16 input must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+
+	// Unmanaged UTF-16 allocation round-trip.
+	let wptr = match AllocUtf16LeCString("OK") {
+		.Some(p) => p
+		.None => {
+			t.Fail("AllocUtf16LeCString failed")
+			return
+		}
+	}
+	unsafe {
+		t.Equal(wptr[0] as I64, 0x4F)
+		t.Equal(wptr[1] as I64, 0x4B)
+		t.Equal(wptr[2] as I64, 0)
+		alloc.Free(wptr)
+	}
+
+	// Platform-agnostic macOS / Linux lifecycle state guards.
+	var lc = BackendLifecycleState.New()
+	t.Assert(!lc.RecordEval(true))
+	t.Assert(lc.MarkOpen(true))
+	t.Assert(!lc.MarkOpen(true))
+	t.Assert(lc.RecordEval(true))
+	t.Assert(lc.RecordEval(true))
+	t.Equal(lc.mainThreadDispatched, 2)
+	t.Assert(lc.BeginClose())
+	t.Assert(!lc.BeginClose())
+	t.Assert(!lc.loopRunning)
+	t.Assert(lc.releasedWebView)
+	t.Assert(lc.releasedWindow)
+	t.Assert(!lc.RecordEval(true))
+	t.Assert(!lc.MarkOpen(false))
+}

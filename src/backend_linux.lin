@@ -2,9 +2,14 @@
 
 @file:When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS && BuildTarget.IS_UNIX)
 
+import core.atomic
 import core.ffi
 import dynload
 import grove.err
+import std.alloc
+import std.ffi as sffi
+
+const MAX_GTK_CLOSE_PUMP_ITERS: I64 = 64
 
 struct WebKitGtkApi {
 	path: String
@@ -16,6 +21,14 @@ struct WebKitGtkApi {
 	gtkContainerAdd: dynload.DynSymbol
 	gtkWidgetShowAll: dynload.DynSymbol
 	gtkWidgetDestroy: dynload.DynSymbol
+	gtkWidgetSetSizeRequest: ?dynload.DynSymbol
+	gtkMain: ?dynload.DynSymbol
+	gtkMainQuit: ?dynload.DynSymbol
+	gtkMainLevel: ?dynload.DynSymbol
+	gtkEventsPending: ?dynload.DynSymbol
+	gtkMainIterationDo: ?dynload.DynSymbol
+	gIdleAdd: ?dynload.DynSymbol
+	gSignalConnectData: ?dynload.DynSymbol
 	webkitWebViewNew: dynload.DynSymbol
 	webkitWebViewLoadUri: dynload.DynSymbol
 	webkitWebViewRunJs: dynload.DynSymbol
@@ -24,8 +37,32 @@ struct WebKitGtkApi {
 	webkitSettingsSetUserAgent: ?dynload.DynSymbol
 }
 
+@ReprC
+struct LinuxIdleEvalTask {
+	webView: *ffi.CVoid
+	scriptCStr: *U8
+	runJsAddr: USize
+}
+
+@ReprC
+struct LinuxIdleCloseTask {
+	window: ?*ffi.CVoid
+	destroyAddr: USize
+	mainLevelAddr: USize
+	mainQuitAddr: USize
+}
+
 let gLinuxRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
 let gLinuxRegSlot: Channel[dynload.SafeRegistry[WebKitGtkApi]] = Channel[dynload.SafeRegistry[WebKitGtkApi]].New(1)
+let gLinuxMainLevelAddr: atomic.U64 = atomic.U64.New(0)
+let gLinuxMainQuitAddr: atomic.U64 = atomic.U64.New(0)
+
+fun OptSymLinux(handle: dynload.DynHandle, name: String) -> ?dynload.DynSymbol {
+	match dynload.Sym(handle, name) {
+		.Ok(s) => .Some(s)
+		.Err(_) => .None
+	}
+}
 
 fun GetLinuxRegistry() -> dynload.SafeRegistry[WebKitGtkApi] {
 	gLinuxRegLock.With(() => {
@@ -43,6 +80,74 @@ fun GetLinuxRegistry() -> dynload.SafeRegistry[WebKitGtkApi] {
 	})
 }
 
+@NoGC
+fun LinuxQuitMainLoopIfActive(mainLevelAddr: USize, mainQuitAddr: USize) {
+	if mainLevelAddr == 0 || mainQuitAddr == 0 { return }
+	let levelFn = mainLevelAddr as ffi.CFunc[() -> U32]
+	if unsafe { levelFn.Call() } > 0u32 {
+		let quitFn = mainQuitAddr as ffi.CFunc[() -> Unit]
+		unsafe {
+			quitFn.Call()
+		}
+	}
+}
+
+@NoGC
+fun LinuxOnWindowDestroy(widget: ?*ffi.CVoid, data: ?*ffi.CVoid) {
+	_ = widget
+	_ = data
+	LinuxQuitMainLoopIfActive(gLinuxMainLevelAddr.Load() as USize, gLinuxMainQuitAddr.Load() as USize)
+}
+
+@NoGC
+fun LinuxIdleEvalCallback(ctx: ?*ffi.CVoid) -> I32 {
+	let raw = match ctx {
+		.Some(p) => p
+		.None => return 0
+	}
+	unsafe {
+		let task = raw as *LinuxIdleEvalTask
+		let runJsFn = (*task).runJsAddr as ffi.CFunc[(*ffi.CVoid, *U8, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> Unit]
+		runJsFn.Call((*task).webView, (*task).scriptCStr, .None, .None, .None)
+		alloc.Free((*task).scriptCStr)
+		alloc.Free(task)
+	}
+	// G_SOURCE_REMOVE = 0
+	0
+}
+
+@NoGC
+fun LinuxIdleCloseCallback(ctx: ?*ffi.CVoid) -> I32 {
+	let raw = match ctx {
+		.Some(p) => p
+		.None => return 0
+	}
+	unsafe {
+		let task = raw as *LinuxIdleCloseTask
+		if let .Some(win) = (*task).window {
+			if (*task).destroyAddr != 0 {
+				let destroyFn = (*task).destroyAddr as ffi.CFunc[(*ffi.CVoid) -> Unit]
+				destroyFn.Call(win)
+			}
+		}
+		LinuxQuitMainLoopIfActive((*task).mainLevelAddr, (*task).mainQuitAddr)
+		alloc.Free(task)
+	}
+	0
+}
+
+fun IsGtkMainLoopActive(api: WebKitGtkApi) -> Bool {
+	match api.gtkMainLevel {
+		.Some(sym) => {
+			let levelFn = sym.AsFunc[() -> U32]()
+			unsafe {
+				levelFn.Call() > 0u32
+			}
+		}
+		.None => false
+	}
+}
+
 fun ResolveLinuxApi(handle: dynload.DynHandle, path: String) -> WebKitGtkApi ! dynload.DynError {
 	let gtkHandle = match dynload.Open("libgtk-3.so.0") {
 		.Ok(h) => h
@@ -56,22 +161,33 @@ fun ResolveLinuxApi(handle: dynload.DynHandle, path: String) -> WebKitGtkApi ! d
 	let gtkContainerAdd = try dynload.Sym(gtkHandle, "gtk_container_add")
 	let gtkWidgetShowAll = try dynload.Sym(gtkHandle, "gtk_widget_show_all")
 	let gtkWidgetDestroy = try dynload.Sym(gtkHandle, "gtk_widget_destroy")
+	let gtkWidgetSetSizeReq = OptSymLinux(gtkHandle, "gtk_widget_set_size_request")
+	let gtkMain = OptSymLinux(gtkHandle, "gtk_main")
+	let gtkMainQuit = OptSymLinux(gtkHandle, "gtk_main_quit")
+	let gtkMainLevel = OptSymLinux(gtkHandle, "gtk_main_level")
+	let gtkEventsPending = OptSymLinux(gtkHandle, "gtk_events_pending")
+	let gtkMainIterDo = OptSymLinux(gtkHandle, "gtk_main_iteration_do")
+
+	var gIdleAdd: ?dynload.DynSymbol = OptSymLinux(gtkHandle, "g_idle_add")
+	if gIdleAdd == .None {
+		if let .Ok(glib) = dynload.Open("libglib-2.0.so.0") {
+			gIdleAdd = OptSymLinux(glib, "g_idle_add")
+		}
+	}
+	var gSignalConnectData: ?dynload.DynSymbol = OptSymLinux(gtkHandle, "g_signal_connect_data")
+	if gSignalConnectData == .None {
+		if let .Ok(gobj) = dynload.Open("libgobject-2.0.so.0") {
+			gSignalConnectData = OptSymLinux(gobj, "g_signal_connect_data")
+		}
+	}
 
 	let webkitWebViewNew = try dynload.Sym(handle, "webkit_web_view_new")
 	let webkitWebViewLoadUri = try dynload.Sym(handle, "webkit_web_view_load_uri")
 	let webkitWebViewRunJs = try dynload.Sym(handle, "webkit_web_view_run_javascript")
-	let getSettings: ?dynload.DynSymbol = match dynload.Sym(handle, "webkit_web_view_get_settings") {
-		.Ok(s) => .Some(s)
-		.Err(_) => .None
-	}
-	let setDevExtras: ?dynload.DynSymbol = match dynload.Sym(handle, "webkit_settings_set_enable_developer_extras") {
-		.Ok(s) => .Some(s)
-		.Err(_) => .None
-	}
-	let setUserAgent: ?dynload.DynSymbol = match dynload.Sym(handle, "webkit_settings_set_user_agent") {
-		.Ok(s) => .Some(s)
-		.Err(_) => .None
-	}
+	let getSettings = OptSymLinux(handle, "webkit_web_view_get_settings")
+	let setDevExtras = OptSymLinux(handle, "webkit_settings_set_enable_developer_extras")
+	let setUserAgent = OptSymLinux(handle, "webkit_settings_set_user_agent")
+
 	.Ok(WebKitGtkApi{
 		path: path
 		gtkInitCheck: gtkInitCheck
@@ -82,6 +198,14 @@ fun ResolveLinuxApi(handle: dynload.DynHandle, path: String) -> WebKitGtkApi ! d
 		gtkContainerAdd: gtkContainerAdd
 		gtkWidgetShowAll: gtkWidgetShowAll
 		gtkWidgetDestroy: gtkWidgetDestroy
+		gtkWidgetSetSizeRequest: gtkWidgetSetSizeReq
+		gtkMain: gtkMain
+		gtkMainQuit: gtkMainQuit
+		gtkMainLevel: gtkMainLevel
+		gtkEventsPending: gtkEventsPending
+		gtkMainIterationDo: gtkMainIterDo
+		gIdleAdd: gIdleAdd
+		gSignalConnectData: gSignalConnectData
 		webkitWebViewNew: webkitWebViewNew
 		webkitWebViewLoadUri: webkitWebViewLoadUri
 		webkitWebViewRunJs: webkitWebViewRunJs
@@ -131,6 +255,12 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	if unsafe { initCheckFn.Call(.None, .None) } == 0 {
 		return .Err(err.GroveError.New(.Unsupported, "webview.linux.open", "GTK display unavailable (gtk_init_check returned false)"))
 	}
+	if let .Some(lvlSym) = api.gtkMainLevel {
+		gLinuxMainLevelAddr.Store(lvlSym.AsFunc[() -> U32]().Addr() as U64)
+	}
+	if let .Some(quitSym) = api.gtkMainQuit {
+		gLinuxMainQuitAddr.Store(quitSym.AsFunc[() -> Unit]().Addr() as U64)
+	}
 	let winNewFn = api.gtkWindowNew.AsFunc[(I32) -> ?*ffi.CVoid]()
 	// GTK_WINDOW_TOPLEVEL = 0
 	let window = match unsafe { winNewFn.Call(0) } {
@@ -148,10 +278,25 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	unsafe {
 		setSizeFn.Call(window, args.width as I32, args.height as I32)
 	}
+	if args.minWidth > 0 || args.minHeight > 0 {
+		if let .Some(sizeReqSym) = api.gtkWidgetSetSizeRequest {
+			let sizeReqFn = sizeReqSym.AsFunc[(*ffi.CVoid, I32, I32) -> Unit]()
+			unsafe {
+				sizeReqFn.Call(window, args.minWidth as I32, args.minHeight as I32)
+			}
+		}
+	}
 	let setResizableFn = api.gtkWindowSetResizable.AsFunc[(*ffi.CVoid, I32) -> Unit]()
 	let resizableFlag: I32 = if args.resizable { 1 } else { 0 }
 	unsafe {
 		setResizableFn.Call(window, resizableFlag)
+	}
+	if let .Some(sigSym) = api.gSignalConnectData {
+		let sigFn = sigSym.AsFunc[(*ffi.CVoid, *U8, ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> Unit], ?*ffi.CVoid, ?*ffi.CVoid, U32) -> U64]()
+		_ = WithCStringCode("destroy", (csig) => {
+			_ = unsafe { sigFn.Call(window, csig, ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> Unit].Of(LinuxOnWindowDestroy), .None, .None, 0u32) }
+			0
+		})
 	}
 
 	let viewNewFn = api.webkitWebViewNew.AsFunc[() -> ?*ffi.CVoid]()
@@ -216,6 +361,29 @@ fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveErro
 		.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.eval_js", "Linux WebKit2GTK runtime not loaded"))
 	}
 	let runJsFn = api.webkitWebViewRunJs.AsFunc[(*ffi.CVoid, *U8, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	if IsGtkMainLoopActive(api) {
+		if let .Some(idleSym) = api.gIdleAdd {
+			let scriptCStr = match sffi.ToCString(script) {
+				.Some(p) => p
+				.None => return .Err(err.GroveError.New(.InvalidInput, "webview.linux.eval_js", "failed to convert script to C string"))
+			}
+			let task = match unsafe alloc.TryAlloc[LinuxIdleEvalTask](1) {
+				.Some(p) => p
+				.None => {
+					unsafe {
+						alloc.Free(scriptCStr)
+					}
+					return .Err(err.GroveError.New(.Internal, "webview.linux.eval_js", "failed to allocate GTK idle eval task"))
+				}
+			}
+			unsafe {
+				*task = LinuxIdleEvalTask{ webView: view; scriptCStr: scriptCStr; runJsAddr: runJsFn.Addr() }
+			}
+			let idleFn = idleSym.AsFunc[(ffi.CFunc[(?*ffi.CVoid) -> I32], *ffi.CVoid) -> U32]()
+			_ = unsafe { idleFn.Call(ffi.CFunc[(?*ffi.CVoid) -> I32].Of(LinuxIdleEvalCallback), task as *ffi.CVoid) }
+			return .Ok(.())
+		}
+	}
 	_ = WithCStringCode(script, (cscript) => {
 		unsafe {
 			runJsFn.Call(view, cscript, .None, .None, .None)
@@ -236,7 +404,35 @@ fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
 		.None => return
 	}
 	let destroyFn = api.gtkWidgetDestroy.AsFunc[(*ffi.CVoid) -> Unit]()
+	if IsGtkMainLoopActive(api) {
+		if let .Some(idleSym) = api.gIdleAdd {
+			if let .Some(task) = unsafe alloc.TryAlloc[LinuxIdleCloseTask](1) {
+				unsafe {
+					*task = LinuxIdleCloseTask{
+						window: .Some(win)
+						destroyAddr: destroyFn.Addr()
+						mainLevelAddr: gLinuxMainLevelAddr.Load() as USize
+						mainQuitAddr: gLinuxMainQuitAddr.Load() as USize
+					}
+				}
+				let idleFn = idleSym.AsFunc[(ffi.CFunc[(?*ffi.CVoid) -> I32], *ffi.CVoid) -> U32]()
+				_ = unsafe { idleFn.Call(ffi.CFunc[(?*ffi.CVoid) -> I32].Of(LinuxIdleCloseCallback), task as *ffi.CVoid) }
+				return
+			}
+		}
+	}
 	unsafe {
 		destroyFn.Call(win)
+	}
+	if let .Some(pendingSym) = api.gtkEventsPending {
+		if let .Some(iterSym) = api.gtkMainIterationDo {
+			let pendingFn = pendingSym.AsFunc[() -> I32]()
+			let iterFn = iterSym.AsFunc[(I32) -> I32]()
+			var i: I64 = 0
+			for i < MAX_GTK_CLOSE_PUMP_ITERS && unsafe { pendingFn.Call() != 0 } {
+				_ = unsafe { iterFn.Call(0) }
+				i += 1
+			}
+		}
 	}
 }

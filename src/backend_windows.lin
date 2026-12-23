@@ -1,93 +1,12 @@
-//! Windows WebView2 dynamic loader backend (`WebView2Loader.dll` + `user32.dll`).
+//! Windows WebView2 platform backend entry points (`PlatformProbeRuntime`,
+//! `PlatformOpenWindow`, `PlatformEvalJs`, `PlatformCloseWindow`).
 
 @file:When(BuildTarget.OS == .Windows)
 
 import core.ffi
 import dynload
 import grove.err
-
-struct WebView2Api {
-	path: String
-	createEnvWithOptions: dynload.DynSymbol
-	getAvailableVersion: ?dynload.DynSymbol
-	compareVersions: ?dynload.DynSymbol
-	createWindowExA: ?dynload.DynSymbol
-	destroyWindow: ?dynload.DynSymbol
-	showWindow: ?dynload.DynSymbol
-}
-
-let gWindowsRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
-let gWindowsRegSlot: Channel[dynload.SafeRegistry[WebView2Api]] = Channel[dynload.SafeRegistry[WebView2Api]].New(1)
-
-fun GetWindowsRegistry() -> dynload.SafeRegistry[WebView2Api] {
-	gWindowsRegLock.With(() => {
-		match gWindowsRegSlot.TryRecv() {
-			.Ok(reg) => {
-				_ = gWindowsRegSlot.TrySend(reg)
-				reg
-			}
-			_ => {
-				let reg = dynload.SafeRegistry[WebView2Api].New()
-				_ = gWindowsRegSlot.TrySend(reg)
-				reg
-			}
-		}
-	})
-}
-
-fun ResolveWebView2Api(handle: dynload.DynHandle, path: String) -> WebView2Api ! dynload.DynError {
-	let createEnv = try dynload.Sym(handle, "CreateCoreWebView2EnvironmentWithOptions")
-	let getVer: ?dynload.DynSymbol = match dynload.Sym(handle, "GetAvailableCoreWebView2BrowserVersionString") {
-		.Ok(sym) => .Some(sym)
-		.Err(_) => .None
-	}
-	let cmpVer: ?dynload.DynSymbol = match dynload.Sym(handle, "CompareBrowserVersions") {
-		.Ok(sym) => .Some(sym)
-		.Err(_) => .None
-	}
-	var createWin: ?dynload.DynSymbol = .None
-	var destroyWin: ?dynload.DynSymbol = .None
-	var showWin: ?dynload.DynSymbol = .None
-	match dynload.Open("user32.dll") {
-		.Ok(u32) => {
-			createWin = match dynload.Sym(u32, "CreateWindowExA") {
-				.Ok(sym) => .Some(sym)
-				.Err(_) => .None
-			}
-			destroyWin = match dynload.Sym(u32, "DestroyWindow") {
-				.Ok(sym) => .Some(sym)
-				.Err(_) => .None
-			}
-			showWin = match dynload.Sym(u32, "ShowWindow") {
-				.Ok(sym) => .Some(sym)
-				.Err(_) => .None
-			}
-		}
-		.Err(_) => {}
-	}
-	.Ok(WebView2Api{
-		path: path
-		createEnvWithOptions: createEnv
-		getAvailableVersion: getVer
-		compareVersions: cmpVer
-		createWindowExA: createWin
-		destroyWindow: destroyWin
-		showWindow: showWin
-	})
-}
-
-fun LoadWindowsApi(cfg: WebViewConfig) -> WebView2Api ! dynload.DynError {
-	let candidates = ResolveWebViewCandidates(cfg)
-	if cfg.explicitLibraryPath.Len() > 0 {
-		let localReg = dynload.SafeRegistry[WebView2Api].New()
-		return localReg.LoadCandidates(candidates, ResolveWebView2Api)
-	}
-	let reg = GetWindowsRegistry()
-	match reg.Current() {
-		.Some(api) => .Ok(api)
-		.None => reg.LoadCandidates(candidates, ResolveWebView2Api)
-	}
-}
+import std.alloc
 
 fun PlatformProbeRuntime(cfg: WebViewConfig) -> RuntimeStatus {
 	match LoadWindowsApi(cfg) {
@@ -111,21 +30,351 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 		.Ok(a) => a
 		.Err(e) => return .Err(MapDynError("webview.windows.open", e))
 	}
-	_ = api
-	_ = args
-	// Creating a live WebView2 controller requires a Win32 COM completion-handler vtable
-	// and STA message loop pump; fail cleanly instead of passing a null COM handler.
-	.Err(err.GroveError.New(.Unsupported, "webview.windows.open", "WebView2 COM host pump is not yet wired in 0.1.0; see README Known Limitations"))
+	let regClassSym = match api.registerClassExA {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "missing user32.RegisterClassExA"))
+	}
+	let createWinSym = match api.createWindowExA {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "missing user32.CreateWindowExA"))
+	}
+	let defProcSym = match api.defWindowProcA {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "missing user32.DefWindowProcA"))
+	}
+	let destroyWinSym = match api.destroyWindow {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "missing user32.DestroyWindow"))
+	}
+	let coInitSym = match api.coInitializeEx {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "missing ole32.CoInitializeEx"))
+	}
+	let coUninitSym = match api.coUninitialize {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "missing ole32.CoUninitialize"))
+	}
+
+	gWinDefWindowProcAddr.Store(defProcSym.AsFunc[(?*ffi.CVoid, U32, USize, ISize) -> ISize]().Addr() as U64)
+	if let .Some(pq) = api.postQuitMessage {
+		gWinPostQuitMsgAddr.Store(pq.AsFunc[(I32) -> Unit]().Addr() as U64)
+	}
+	if let .Some(gr) = api.getClientRect {
+		gWinGetClientRectAddr.Store(gr.AsFunc[(*ffi.CVoid, *WinRect) -> I32]().Addr() as U64)
+	}
+
+	let hostPtr = match unsafe alloc.TryAlloc[WinWebViewHost](1) {
+		.Some(p) => p
+		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "failed to allocate WebView2 host state"))
+	}
+	unsafe {
+		*hostPtr = WinWebViewHost{
+			hwnd: .None
+			env: .None
+			controller: .None
+			webView: .None
+			comOwned: 0
+			destroyWindowAddr: destroyWinSym.AsFunc[(*ffi.CVoid) -> I32]().Addr()
+			coUninitializeAddr: coUninitSym.AsFunc[() -> Unit]().Addr()
+		}
+	}
+
+	let coInitFn = coInitSym.AsFunc[(?*ffi.CVoid, U32) -> I32]()
+	let coHr = unsafe { coInitFn.Call(.None, COM_COINIT_APARTMENTTHREADED) }
+	if coHr == COM_S_OK || coHr == COM_S_FALSE {
+		unsafe {
+			(*hostPtr).comOwned = 1
+		}
+	} else if coHr != COM_RPC_E_CHANGED_MODE {
+		unsafe {
+			CleanupWinHost(hostPtr)
+		}
+		return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "CoInitializeEx failed"))
+	}
+
+	let hInstance: ?*ffi.CVoid = match api.getModuleHandleA {
+		.Some(gm) => {
+			let getModFn = gm.AsFunc[(?*U8) -> ?*ffi.CVoid]()
+			unsafe {
+				getModFn.Call(.None)
+			}
+		}
+		.None => .None
+	}
+	let className = "GroveWebViewClass"
+	if !gWinClassRegistered.Load() {
+		let regRc = WithCStringCode(className, (cname) => {
+			var wc = WinWndClassExA{
+				cbSize: SizeOf[WinWndClassExA]() as U32
+				style: CS_HREDRAW | CS_VREDRAW
+				lpfnWndProc: ffi.CFunc[(?*ffi.CVoid, U32, USize, ISize) -> ISize].Of(GroveWebViewWndProc)
+				cbClsExtra: 0
+				cbWndExtra: 0
+				hInstance: hInstance
+				hIcon: .None
+				hCursor: .None
+				hbrBackground: .Some(COLOR_WINDOW_PLUS_1 as *ffi.CVoid)
+				lpszMenuName: .None
+				lpszClassName: .Some(cname)
+				hIconSm: .None
+			}
+			let regFn = regClassSym.AsFunc[(*WinWndClassExA) -> U16]()
+			let atom = unsafe { regFn.Call(&wc) }
+			if atom != 0u16 {
+				1
+			} else {
+				match api.getLastError {
+					.Some(ge) => {
+						let getErrFn = ge.AsFunc[() -> U32]()
+						if unsafe { getErrFn.Call() } == ERROR_CLASS_ALREADY_EXISTS {
+							1
+						} else {
+							0
+						}
+					}
+					.None => 0
+				}
+			}
+		})
+		if regRc == 0 {
+			unsafe {
+				CleanupWinHost(hostPtr)
+			}
+			return .Err(err.GroveError.New(.Internal, "webview.windows.open", "RegisterClassExA failed"))
+		}
+		gWinClassRegistered.Store(true)
+	}
+
+	let style = if args.resizable { WS_OVERLAPPEDWINDOW } else { WS_FIXED_DIALOG }
+	let createWinFn = createWinSym.AsFunc[(U32, *U8, *U8, U32, I32, I32, I32, I32, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]()
+	let hwndOpt = WithCStringPtr(className, (cname) => { WithCStringPtr(args.title, (ctitle) => { unsafe { createWinFn.Call(0u32, cname, ctitle, style, CW_USEDEFAULT, CW_USEDEFAULT, args.width as I32, args.height as I32, .None, .None, hInstance, .None) } }) })
+	let hwnd = match hwndOpt {
+		.Some(h) => h
+		.None => {
+			unsafe {
+				CleanupWinHost(hostPtr)
+			}
+			return .Err(err.GroveError.New(.Internal, "webview.windows.open", "CreateWindowExA failed"))
+		}
+	}
+	unsafe {
+		(*hostPtr).hwnd = .Some(hwnd)
+	}
+	gWinActiveHwndAddr.Store(hwnd as USize as U64)
+
+	// Step 1: CreateCoreWebView2EnvironmentWithOptions with C-ABI COM completion handler.
+	let envPtr = match CreateWebView2Env(api) {
+		.Ok(p) => p
+		.Err(e) => {
+			unsafe {
+				CleanupWinHost(hostPtr)
+			}
+			return .Err(e)
+		}
+	}
+	unsafe {
+		(*hostPtr).env = .Some(envPtr)
+	}
+
+	// Step 2: CreateCoreWebView2Controller with C-ABI COM completion handler.
+	let ctrlPtr = match CreateWebView2Controller(api, envPtr, hwnd) {
+		.Ok(p) => p
+		.Err(e) => {
+			unsafe {
+				CleanupWinHost(hostPtr)
+			}
+			return .Err(e)
+		}
+	}
+	unsafe {
+		(*hostPtr).controller = .Some(ctrlPtr)
+	}
+	gWinActiveCtrlAddr.Store(ctrlPtr as USize as U64)
+
+	// Step 3: Acquire ICoreWebView2, configure devtools, resize bounds, navigate, and show HWND.
+	let webViewPtr = match AcquireAndNavigateWebView2(hwnd, ctrlPtr, args) {
+		.Ok(p) => p
+		.Err(e) => {
+			unsafe {
+				CleanupWinHost(hostPtr)
+			}
+			return .Err(e)
+		}
+	}
+	unsafe {
+		(*hostPtr).webView = .Some(webViewPtr)
+	}
+
+	if let .Some(showSym) = api.showWindow {
+		let showFn = showSym.AsFunc[(*ffi.CVoid, I32) -> I32]()
+		_ = unsafe { showFn.Call(hwnd, SW_SHOW) }
+	}
+	if let .Some(updSym) = api.updateWindow {
+		let updFn = updSym.AsFunc[(*ffi.CVoid) -> I32]()
+		_ = unsafe { updFn.Call(hwnd) }
+	}
+	.Ok(PlatformHandles{ window: .Some(hwnd); webView: .Some(hostPtr as *ffi.CVoid) })
+}
+
+fun CreateWebView2Env(api: WebView2Api) -> *ffi.CVoid ! err.GroveError {
+	let envHandler = match AllocComHandler(COM_HANDLER_ENV, .None, .None) {
+		.Some(h) => h
+		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "failed to allocate env completion handler"))
+	}
+	let createEnvFn = api.createEnvWithOptions.AsFunc[(?*U16, ?*U16, ?*ffi.CVoid, *ffi.CVoid) -> I32]()
+	let envHr = unsafe { createEnvFn.Call(.None, .None, .None, envHandler as *ffi.CVoid) }
+	if !ComSucceeded(envHr) {
+		_ = ComHandlerRelease(.Some(envHandler as *ffi.CVoid))
+		return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "CreateCoreWebView2EnvironmentWithOptions failed"))
+	}
+	let completed = unsafe { PumpStaUntilHandlerDone(api, envHandler) }
+	let resHr = unsafe { (*envHandler).resultHr }
+	let envOpt = unsafe { ComHandlerTakeOutPtr(envHandler) }
+	_ = ComHandlerRelease(.Some(envHandler as *ffi.CVoid))
+	if !completed || !ComSucceeded(resHr) {
+		unsafe {
+			_ = ComSafeRelease(envOpt)
+		}
+		return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "WebView2 environment creation failed or aborted"))
+	}
+	match envOpt {
+		.Some(p) => .Ok(p)
+		.None => .Err(err.GroveError.New(.Internal, "webview.windows.open", "missing WebView2 environment pointer"))
+	}
+}
+
+fun CreateWebView2Controller(api: WebView2Api, envPtr: *ffi.CVoid, hwnd: *ffi.CVoid) -> *ffi.CVoid ! err.GroveError {
+	let createCtrlSlot = match unsafe ComGetVtblSlot(.Some(envPtr), WV2_ENV_CREATE_CONTROLLER_SLOT) {
+		.Some(f) => f
+		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "missing CreateCoreWebView2Controller vtable slot"))
+	}
+	let ctrlHandler = match AllocComHandler(COM_HANDLER_CTRL, .None, .None) {
+		.Some(h) => h
+		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "failed to allocate controller completion handler"))
+	}
+	let createCtrlFn = createCtrlSlot as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> I32]
+	let startHr = unsafe { createCtrlFn.Call(envPtr, hwnd, ctrlHandler as *ffi.CVoid) }
+	if !ComSucceeded(startHr) {
+		_ = ComHandlerRelease(.Some(ctrlHandler as *ffi.CVoid))
+		return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "CreateCoreWebView2Controller call failed"))
+	}
+	let completed = unsafe { PumpStaUntilHandlerDone(api, ctrlHandler) }
+	let resHr = unsafe { (*ctrlHandler).resultHr }
+	let ctrlOpt = unsafe { ComHandlerTakeOutPtr(ctrlHandler) }
+	_ = ComHandlerRelease(.Some(ctrlHandler as *ffi.CVoid))
+	if !completed || !ComSucceeded(resHr) {
+		unsafe {
+			_ = ComSafeRelease(ctrlOpt)
+		}
+		return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "WebView2 controller creation failed or aborted"))
+	}
+	match ctrlOpt {
+		.Some(p) => .Ok(p)
+		.None => .Err(err.GroveError.New(.Internal, "webview.windows.open", "missing WebView2 controller pointer"))
+	}
+}
+
+fun AcquireAndNavigateWebView2(hwnd: *ffi.CVoid, ctrlPtr: *ffi.CVoid, args: WindowInitArgs) -> *ffi.CVoid ! err.GroveError {
+	let getCoreSlot = match unsafe ComGetVtblSlot(.Some(ctrlPtr), WV2_CTRL_GET_CORE_WEBVIEW2_SLOT) {
+		.Some(f) => f
+		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "missing get_CoreWebView2 vtable slot"))
+	}
+	var corePtr: ?*ffi.CVoid = .None
+	let getCoreFn = getCoreSlot as ffi.CFunc[(*ffi.CVoid, *?*ffi.CVoid) -> I32]
+	if !ComSucceeded(unsafe { getCoreFn.Call(ctrlPtr, &corePtr) }) {
+		return .Err(err.GroveError.New(.Internal, "webview.windows.open", "get_CoreWebView2 failed"))
+	}
+	let webViewPtr = match corePtr {
+		.Some(p) => p
+		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "missing ICoreWebView2 pointer"))
+	}
+	if let .Some(getSettingsSlot) = unsafe ComGetVtblSlot(.Some(webViewPtr), WV2_CORE_GET_SETTINGS_SLOT) {
+		var settingsPtr: ?*ffi.CVoid = .None
+		let getSettingsFn = getSettingsSlot as ffi.CFunc[(*ffi.CVoid, *?*ffi.CVoid) -> I32]
+		if ComSucceeded(unsafe { getSettingsFn.Call(webViewPtr, &settingsPtr) }) {
+			if let .Some(settings) = settingsPtr {
+				if let .Some(putDevSlot) = unsafe ComGetVtblSlot(.Some(settings), WV2_SETTINGS_PUT_DEVTOOLS_SLOT) {
+					let putDevFn = putDevSlot as ffi.CFunc[(*ffi.CVoid, I32) -> I32]
+					let devFlag: I32 = if args.allowDevTools { 1 } else { 0 }
+					_ = unsafe { putDevFn.Call(settings, devFlag) }
+				}
+				_ = unsafe { ComSafeRelease(.Some(settings)) }
+			}
+		}
+	}
+	unsafe {
+		SyncControllerBounds(hwnd, ctrlPtr, gWinGetClientRectAddr.Load())
+		_ = ControllerPutVisible(ctrlPtr, 1)
+	}
+	let navUrlW = match AllocUtf16LeCString(args.url) {
+		.Some(p) => p
+		.None => {
+			unsafe {
+				_ = ComSafeRelease(.Some(webViewPtr))
+			}
+			return .Err(err.GroveError.New(.InvalidInput, "webview.windows.open", "failed to encode URL as UTF-16LE"))
+		}
+	}
+	let navSlot = match unsafe ComGetVtblSlot(.Some(webViewPtr), WV2_CORE_NAVIGATE_SLOT) {
+		.Some(f) => f
+		.None => {
+			unsafe {
+				alloc.Free(navUrlW)
+				_ = ComSafeRelease(.Some(webViewPtr))
+			}
+			return .Err(err.GroveError.New(.Internal, "webview.windows.open", "missing ICoreWebView2::Navigate vtable slot"))
+		}
+	}
+	let navFn = navSlot as ffi.CFunc[(*ffi.CVoid, *U16) -> I32]
+	let navHr = unsafe { navFn.Call(webViewPtr, navUrlW) }
+	unsafe {
+		alloc.Free(navUrlW)
+	}
+	if !ComSucceeded(navHr) {
+		unsafe {
+			_ = ComSafeRelease(.Some(webViewPtr))
+		}
+		return .Err(err.GroveError.New(.Internal, "webview.windows.open", "ICoreWebView2::Navigate failed"))
+	}
+	.Ok(webViewPtr)
 }
 
 fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveError {
-	_ = webView
-	_ = script
-	.Err(err.GroveError.New(.Unsupported, "webview.windows.eval_js", "WebView2 COM script execution requires an active controller"))
+	let rawHost = match webView {
+		.Some(p) => p
+		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.windows.eval_js", "missing WebView2 host handle"))
+	}
+	let hostPtr = rawHost as *WinWebViewHost
+	let corePtr = match unsafe (*hostPtr).webView {
+		.Some(p) => p
+		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.windows.eval_js", "ICoreWebView2 is not initialized"))
+	}
+	let execSlot = match unsafe ComGetVtblSlot(.Some(corePtr), WV2_CORE_EXECUTE_SCRIPT_SLOT) {
+		.Some(f) => f
+		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.eval_js", "missing ExecuteScript vtable slot"))
+	}
+	let scriptW = match AllocUtf16LeCString(script) {
+		.Some(p) => p
+		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.windows.eval_js", "failed to encode script as UTF-16LE"))
+	}
+	let execFn = execSlot as ffi.CFunc[(*ffi.CVoid, *U16, ?*ffi.CVoid) -> I32]
+	let hr = unsafe { execFn.Call(corePtr, scriptW, .None) }
+	unsafe {
+		alloc.Free(scriptW)
+	}
+	if !ComSucceeded(hr) {
+		return .Err(err.GroveError.New(.Internal, "webview.windows.eval_js", "ICoreWebView2::ExecuteScript failed"))
+	}
+	.Ok(.())
 }
 
 fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
-	_ = webView
+	if let .Some(rawHost) = webView {
+		unsafe {
+			CleanupWinHost(rawHost as *WinWebViewHost)
+		}
+		return
+	}
 	if let .Some(hwnd) = window {
 		match GetWindowsRegistry().Current() {
 			.Some(api) => {

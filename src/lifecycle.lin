@@ -1,0 +1,219 @@
+//! Platform-agnostic cleanup ownership tracker, backend lifecycle guards,
+//! and UTF-16LE encoder for Win32 / WebView2 `LPCWSTR` APIs.
+
+import grove.err
+import std.alloc
+
+// --- Cleanup Ownership Tracker (Shared by Live Backend & Headless Tests) ---
+
+/// Tracks active Win32/WebView2 resources so failure-path unwinding and `Close()` release
+/// every owned resource strictly once in reverse dependency order.
+pub struct ComCleanupPlan {
+	pub hasWebView: Bool
+	pub hasController: Bool
+	pub controllerClosed: Bool
+	pub hasEnv: Bool
+	pub hasEnvHandler: Bool
+	pub hasCtrlHandler: Bool
+	pub hasHwnd: Bool
+	pub comOwned: Bool
+}
+
+def ComCleanupPlan {
+	pub fun Empty() -> ComCleanupPlan {
+		ComCleanupPlan{
+			hasWebView: false
+			hasController: false
+			controllerClosed: false
+			hasEnv: false
+			hasEnvHandler: false
+			hasCtrlHandler: false
+			hasHwnd: false
+			comOwned: false
+		}
+	}
+
+	/// Computes the ordered cleanup actions and clears ownership flags idempotently.
+	pub fun DrainActions(var self) -> List[String] {
+		let actions: List[String] = []
+		if self.hasWebView {
+			actions.Push("webview.release")
+			self.hasWebView = false
+		}
+		if self.hasController {
+			if !self.controllerClosed {
+				actions.Push("controller.close")
+				self.controllerClosed = true
+			}
+			actions.Push("controller.release")
+			self.hasController = false
+		}
+		if self.hasEnv {
+			actions.Push("env.release")
+			self.hasEnv = false
+		}
+		if self.hasCtrlHandler {
+			actions.Push("ctrl_handler.release")
+			self.hasCtrlHandler = false
+		}
+		if self.hasEnvHandler {
+			actions.Push("env_handler.release")
+			self.hasEnvHandler = false
+		}
+		if self.hasHwnd {
+			actions.Push("hwnd.destroy")
+			self.hasHwnd = false
+		}
+		if self.comOwned {
+			actions.Push("com.uninitialize")
+			self.comOwned = false
+		}
+		actions
+	}
+}
+
+/// Platform-agnostic lifecycle state guard used to verify open/eval/close ordering and
+/// idempotent main-thread / idle-loop shutdown invariants in headless CI.
+pub struct BackendLifecycleState {
+	pub open: Bool
+	pub closed: Bool
+	pub loopRunning: Bool
+	pub mainThreadDispatched: I64
+	pub releasedWindow: Bool
+	pub releasedWebView: Bool
+}
+
+def BackendLifecycleState {
+	pub fun New() -> BackendLifecycleState {
+		BackendLifecycleState{
+			open: false
+			closed: false
+			loopRunning: false
+			mainThreadDispatched: 0
+			releasedWindow: false
+			releasedWebView: false
+		}
+	}
+
+	pub fun MarkOpen(var self, startLoop: Bool) -> Bool {
+		if self.open || self.closed { return false }
+		self.open = true
+		self.loopRunning = startLoop
+		true
+	}
+
+	pub fun RecordEval(var self, dispatchedToMain: Bool) -> Bool {
+		if !self.open || self.closed { return false }
+		if dispatchedToMain {
+			self.mainThreadDispatched = self.mainThreadDispatched + 1
+		}
+		true
+	}
+
+	pub fun BeginClose(var self) -> Bool {
+		if self.closed { return false }
+		self.closed = true
+		self.open = false
+		self.loopRunning = false
+		if !self.releasedWebView {
+			self.releasedWebView = true
+		}
+		if !self.releasedWindow {
+			self.releasedWindow = true
+		}
+		true
+	}
+}
+
+// --- UTF-16LE Encoder for Win32 / WebView2 `LPCWSTR` ---
+
+/// Encodes a UTF-8 `String` into NUL-terminated UTF-16LE code units in `out`.
+///
+/// Rejects embedded NUL (`\0`) bytes with `GroveErrorKind.InvalidInput`. Properly handles
+/// ASCII, BMP multi-byte sequences, and astral plane code points via UTF-16 surrogate pairs.
+pub fun EncodeUtf16LeInto(s: String, out: List[U16]) -> Unit ! err.GroveError {
+	out.Clear()
+	let bs = s.Bytes()
+	let n = bs.Len()
+	out.Reserve(n + 1)
+	var i: I64 = 0
+	for i < n {
+		let b0 = bs[i]
+		if b0 == 0u8 {
+			out.Clear()
+			return .Err(err.GroveError.New(.InvalidInput, "webview.utf16", "string must not contain NUL bytes"))
+		}
+		var cp: U32 = 0u32
+		if b0 < 0x80u8 {
+			cp = b0 as U32
+			i += 1
+		} else if b0 & 0xE0u8 == 0xC0u8 && i + 1 < n {
+			let b1 = bs[i + 1]
+			if b1 & 0xC0u8 != 0x80u8 {
+				cp = 0xFFFDu32
+				i += 1
+			} else {
+				cp = (b0 & 0x1Fu8) as U32 << 6 | (b1 & 0x3Fu8) as U32
+				i += 2
+			}
+		} else if b0 & 0xF0u8 == 0xE0u8 && i + 2 < n {
+			let b1 = bs[i + 1]
+			let b2 = bs[i + 2]
+			if b1 & 0xC0u8 != 0x80u8 || b2 & 0xC0u8 != 0x80u8 {
+				cp = 0xFFFDu32
+				i += 1
+			} else {
+				cp = (b0 & 0x0Fu8) as U32 << 12 | (b1 & 0x3Fu8) as U32 << 6 | (b2 & 0x3Fu8) as U32
+				i += 3
+			}
+		} else if b0 & 0xF8u8 == 0xF0u8 && i + 3 < n {
+			let b1 = bs[i + 1]
+			let b2 = bs[i + 2]
+			let b3 = bs[i + 3]
+			if b1 & 0xC0u8 != 0x80u8 || b2 & 0xC0u8 != 0x80u8 || b3 & 0xC0u8 != 0x80u8 {
+				cp = 0xFFFDu32
+				i += 1
+			} else {
+				cp = (b0 & 0x07u8) as U32 << 18 | (b1 & 0x3Fu8) as U32 << 12 | (b2 & 0x3Fu8) as U32 << 6 | (b3 & 0x3Fu8) as U32
+				i += 4
+			}
+		} else {
+			cp = 0xFFFDu32
+			i += 1
+		}
+		if cp > 0x10FFFFu32 {
+			cp = 0xFFFDu32
+		}
+		if cp <= 0xFFFFu32 {
+			out.Push(cp as U16)
+		} else {
+			let adj = cp - 0x10000u32
+			out.Push((0xD800u32 + (adj >> 10)) as U16)
+			out.Push((0xDC00u32 + (adj & 0x3FFu32)) as U16)
+		}
+	}
+	out.Push(0u16)
+	.Ok(.())
+}
+
+/// Allocates a NUL-terminated UTF-16LE buffer on the unmanaged heap (free with `std.alloc.Free`).
+pub fun AllocUtf16LeCString(s: String) -> ?*U16 {
+	let units: List[U16] = []
+	match EncodeUtf16LeInto(s, units) {
+		.Ok(_) => {}
+		.Err(_) => return .None
+	}
+	let count = units.Len()
+	let buf = match unsafe alloc.TryAlloc[U16](count) {
+		.Some(p) => p
+		.None => return .None
+	}
+	var i: I64 = 0
+	for i < count {
+		unsafe {
+			buf[i] = units[i]
+		}
+		i += 1
+	}
+	.Some(buf)
+}

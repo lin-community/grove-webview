@@ -1,5 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
+import core.ffi
 import grove.desktop
 import grove.err
 import std.os
@@ -56,12 +57,21 @@ fun TestConcurrentProbeValidateAndCloseRace(t: ^testing.Test) {
 		}
 	}
 	let missingCfg = WebViewConfig{ explicitLibraryPath: "__lin_missing_webview_race__.so" }
+	let sharedHandler = match AllocComHandler(COM_HANDLER_ENV, .None, .None) {
+		.Some(h) => h
+		.None => {
+			t.Fail("AllocComHandler failed")
+			return
+		}
+	}
+	let sharedHandlerAddr = sharedHandler as USize as U64
 	let tasks: List[Task[Bool]] = []
 	var w: I64 = 0
 	for w < 4 {
 		let wid = w
 		let tk = spawn {
 			var ok = true
+			let utf16Buf: List[U16] = []
 			var i: I64 = 0
 			for i < 250 {
 				let status = ProbeRuntimeWith(missingCfg)
@@ -91,6 +101,22 @@ fun TestConcurrentProbeValidateAndCloseRace(t: ^testing.Test) {
 						ok = false
 					}
 				}
+				match EncodeUtf16LeInto("w" + wid.ToString() + ":ok", utf16Buf) {
+					.Ok(_) => {
+						if utf16Buf.Len() == 0 || utf16Buf[utf16Buf.Len() - 1] != 0u16 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				let hPtr: ?*ffi.CVoid = .Some(sharedHandlerAddr as USize as *ffi.CVoid)
+				let rcAfterAdd = ComHandlerAddRef(hPtr)
+				let rcAfterRel = ComHandlerRelease(hPtr)
+				if rcAfterAdd < 2u32 || rcAfterRel < 1u32 {
+					ok = false
+				}
 				if i == 125 {
 					drv.Close()
 				}
@@ -107,6 +133,8 @@ fun TestConcurrentProbeValidateAndCloseRace(t: ^testing.Test) {
 		t.Assert(tasks[w].Join())
 		w += 1
 	}
+	let finalRef = ComHandlerRelease(.Some(sharedHandler as *ffi.CVoid))
+	t.Equal(finalRef as I64, 0)
 	drv.Close()
 	t.Assert(!drv.IsOpen())
 	t.Equal((*drv.state).hookCloseCalls, 1)
