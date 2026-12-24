@@ -1,8 +1,8 @@
 # grove-webview
 
-面向 [`grove.desktop`](https://github.com/lin-community/grove) 的轻量级跨平台原生 WebView **FFI 插件**，基于 [`dynload`](https://github.com/lin-community/dynload) 与 `std.ffi` 实现，适用于 [Lin](https://github.com/linlang-dev/lin)（`>= 0.20.0`）。
+面向 [`grove.webview`](https://github.com/lin-community/grove) 的轻量级跨平台原生 WebView **FFI 插件**，基于 [`dynload`](https://github.com/lin-community/dynload) 与 `std.ffi` 实现，适用于 [Lin](https://github.com/linlang-dev/lin)（`>= 0.21.0`）。
 
-> **说明：** 本包是 **FFI 插件**（非 `[pure]`）。桌面壳的纯 Lin 核心逻辑——命令路由、默认拒绝（fail-closed）能力白名单、256-bit 启动令牌校验、IPC 分发以及无头 Mock 测试——全部保留在 `grove.desktop` 中。
+> **说明：** 本包是 **FFI 插件**（非 `[pure]`）。桌面壳的纯 Lin 核心逻辑——命令路由、默认拒绝（fail-closed）能力白名单、256-bit 启动令牌校验、IPC 分发以及无头 Mock 测试——全部保留在 `grove.webview` 中。
 
 ## 特性
 
@@ -17,10 +17,10 @@
   - 拒绝 `title`、`url`、`userAgent`、`explicitLibraryPath` 与 JS 脚本中的嵌入 `\0` 字节（并在 `userAgent` 中拒绝控制字符/CRLF）。
   - `EscapeJsEvalPayload` 拒绝 NUL 与超长脚本，安全转义 `\`、`"`、`'`、`\r`、`\n`、`\t`、`</`、U+2028/U+2029 与其余 ASCII 控制字节；无需转义时走零分配快路径。
 - **并发安全与生命周期**：
-  - `NativeWebViewDriver` 实现 `grove.desktop.WebViewDriver`（`Open`、`EvalJs`、`Close`），并提供 `IsOpen`、`Backend`、`LibraryPath`、`AllowHttpsRemote`。
+  - `NativeWebViewDriver` 实现 `grove.webview.WebViewDriver`（`Open`、`EvalJs`、`Close`），并提供 `IsOpen`、`Backend`、`LibraryPath`、`AllowHttpsRemote`。
   - 使用堆箱状态 + 同级 `Channel[Bool](1)` 信号量锁，`Close()` 幂等且支持多协程并发调用。
 - **与 `dialogs@0.1.1` 天然配对**：
-  - 本仓**不重复实现**文件选择/保存对话框、文件夹选择、消息框、系统通知和托盘图标；应用层在 `grove.desktop` 注册受 `Capability.Dialogs` 管控的命令回调时直接调用 `lin-community/dialogs`（`>= 0.1.1`）即可。
+  - 本仓**不重复实现**文件选择/保存对话框、文件夹选择、消息框、系统通知和托盘图标；应用层在 `grove.webview` 注册受 `Capability.Dialogs` 管控的命令回调时直接调用 `lin-community/dialogs`（`>= 0.1.1`）即可。
 
 ## 快速上手
 
@@ -31,7 +31,7 @@ grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.2.0" }
 ```
 
 ```lin
-import grove.desktop
+import grove.webview
 import grove_webview
 
 fun Main() {
@@ -51,7 +51,7 @@ fun Main() {
 			return
 		}
 	}
-	let app = match desktop.DesktopApp.New(desktop.WindowOptions{ title: "My Grove App" }) {
+	let app = match webview.WebViewApp.New(webview.WindowOptions{ title: "My Grove App" }) {
 		.Ok(a) => a
 		.Err(e) => {
 			println("初始化应用失败: " + e.ToString())
@@ -76,7 +76,7 @@ fun Main() {
   - `NativeDriverWith(cfg: WebViewConfig) -> NativeWebViewDriver ! err.GroveError`
   - `ValidateLaunchUrl(url: String, allowHttpsRemote: Bool) -> Unit ! err.GroveError`
   - `EscapeJsEvalPayload(script: String) -> String ! err.GroveError`
-  - `BuildWindowInitArgs(url: String, opts: desktop.WindowOptions, cfg: WebViewConfig) -> WindowInitArgs ! err.GroveError`
+  - `BuildWindowInitArgs(url: String, opts: webview.WindowOptions, cfg: WebViewConfig) -> WindowInitArgs ! err.GroveError`
   - `ResolveWebViewCandidates(cfg: WebViewConfig) -> List[String]`
   - `ResolveWebViewCandidatesForOs(explicitPath: String, osName: String) -> List[String]`
   - `BackendNameForOs(osName: String) -> String`
@@ -84,7 +84,7 @@ fun Main() {
   - `ContainsNulByte(s: String) -> Bool`
   - `ValidateCStringField(fieldName: String, value: String, maxBytes: I64, rejectControls: Bool) -> Unit ! err.GroveError`
   - `MapDynError(op: String, e: dynload.DynError) -> err.GroveError`
-- `NativeWebViewDriver` 方法（实现 `grove.desktop.WebViewDriver`）：`Open(self, url, opts)`、`EvalJs(self, script)`、`Close(self)`、`IsOpen(self)`、`Backend(self)`、`LibraryPath(self)`、`AllowHttpsRemote(self)`。
+- `NativeWebViewDriver` 方法（实现 `grove.webview.WebViewDriver`）：`Open(self, url, opts)`、`EvalJs(self, script)`、`Close(self)`、`IsOpen(self)`、`Backend(self)`、`LibraryPath(self)`、`AllowHttpsRemote(self)`。
 
 ## 性能基线（Performance Baselines）
 
@@ -114,7 +114,7 @@ lin test --no-cache --race -v .   # Linux/macOS
 - **FFI 插件边界**：本包通过 `dynload` 与 `std.ffi` 动态加载系统 WebView 共享库，属于**非 `[pure]` 包**；`wasm32` / `js` / `bare` 等无动态库目标通过 `backend_stub.lin` 安全编译，并返回 `available: false` / `.Unsupported`。
 - **Windows WebView2 COM 宿主与 STA 消息泵（`0.2.0`）**：`backend_windows_com.lin` + `backend_windows_win32.lin` + `backend_windows.lin` 已实现 C-ABI `IUnknown` 与 WebView2 完成回调虚表、UTF-16LE `LPCWSTR` 编码器、Win32 STA 消息泵、`ExecuteScript` 及失败路径逆序资源释放。自动化单测在无头环境下验证了 COM 虚表布局、`QueryInterface`/`AddRef`/`Release` 引用计数、`Invoke` 回调派发、错误清理顺序与 UTF-16LE 编码；交互式渲染建议在安装有 Evergreen WebView2 运行时的真实 Windows 桌面做手动冒烟验证。
 - **macOS / Linux 生命周期与无头 CI**：`backend_macos.lin`（`NSApplication` + `NSWindow` + `WKWebView`，含 GCD 主队列派发与确定性 `Close()` 释放）与 `backend_linux.lin`（`WebKit2GTK` + `GTK3`，含 `gtk_init_check`、`destroy` → 安全 `gtk_main_quit` 及 `g_idle_add` JS/销毁派发）均可无弹窗编译与探测。2-OS 自动化 CI 全程 **100% 无头运行**（无 Xvfb、无 `DISPLAY`、不打开真实窗口）；建议在目标桌面环境执行一次手动 GUI 冒烟验证。
-- **环回 HTTP 需显式端口**：`ValidateLaunchUrl` 要求环回 `http://` URL 必须包含显式端口（`1..65535`，与 `grove.desktop` 默认绑定的 `127.0.0.1:0` 一致）。
+- **环回 HTTP 需显式端口**：`ValidateLaunchUrl` 要求环回 `http://` URL 必须包含显式端口（`1..65535`，与 `grove.webview` 默认绑定的 `127.0.0.1:0` 一致）。
 - **不重复实现弹窗与托盘**：原生文件对话框、消息提示、通知与系统托盘请搭配 `lin-community/dialogs@0.1.1` 使用。
 
 ## 许可证

@@ -1,8 +1,8 @@
 @file:When(BuildTarget.IS_TEST)
 
 import core.ffi
-import grove.desktop
 import grove.err
+import grove.webview
 import std.os
 import std.strings
 import std.testing
@@ -49,7 +49,7 @@ fun StringWithNul(prefix: String, suffix: String) -> String {
 @When(BuildTarget.HAS_THREADS)
 fun TestConcurrentProbeValidateAndCloseRace(t: ^testing.Test) {
 	let drv = NewHeadlessTestDriver(WebViewConfig{})
-	match drv.Open("http://127.0.0.1:41234/", desktop.WindowOptions{ title: "Race" }) {
+	match drv.Open("http://127.0.0.1:41234/", webview.WindowOptions{ title: "Race" }) {
 		.Ok(_) => {}
 		.Err(e) => {
 			t.Fail("Open failed: " + e.ToString())
@@ -236,7 +236,7 @@ fun TestEscapeJsEvalPayload(t: ^testing.Test) {
 
 @Test
 fun TestBuildWindowInitArgsAndTraitLifecycle(t: ^testing.Test) {
-	let opts = desktop.WindowOptions{
+	let opts = webview.WindowOptions{
 		title: "My App"
 		width: 1024
 		height: 768
@@ -262,10 +262,15 @@ fun TestBuildWindowInitArgsAndTraitLifecycle(t: ^testing.Test) {
 		.Err(e) => t.Fail("BuildWindowInitArgs failed: " + e.ToString())
 	}
 
-	// Verify NativeWebViewDriver implements grove.desktop.WebViewDriver trait object.
+	// Verify NativeWebViewDriver implements grove.webview.WebViewDriver and WindowController trait objects.
 	let drv = NewHeadlessTestDriver(cfg)
 	t.Assert(!drv.IsOpen())
-	let traitDrv: dyn desktop.WebViewDriver = drv
+	let traitDrv: dyn webview.WebViewDriver = drv
+	let winCtrl: dyn webview.WindowController = drv
+	match winCtrl.Show() {
+		.Ok(_) => t.Fail("Show while closed must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
 	match traitDrv.Open("http://127.0.0.1:4567/", opts) {
 		.Ok(_) => {}
 		.Err(e) => {
@@ -401,19 +406,101 @@ fun TestNulMissingLibraryAndOpenGuards(t: ^testing.Test) {
 
 	// Open rejects malicious URL and NUL title before marking driver open.
 	let drv = NewHeadlessTestDriver(WebViewConfig{})
-	match drv.Open("file:///etc/passwd", desktop.WindowOptions{ title: "Bad" }) {
+	match drv.Open("file:///etc/passwd", webview.WindowOptions{ title: "Bad" }) {
 		.Ok(_) => t.Fail("file:// URL must fail")
 		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
 	}
 	t.Assert(!drv.IsOpen())
-	match drv.Open("http://127.0.0.1:8080/", desktop.WindowOptions{ title: StringWithNul("My", "App") }) {
+	match drv.Open("http://127.0.0.1:8080/", webview.WindowOptions{ title: StringWithNul("My", "App") }) {
 		.Ok(_) => t.Fail("NUL title must fail")
 		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
 	}
 	t.Assert(!drv.IsOpen())
-	match drv.Open("http://127.0.0.1:8080/", desktop.WindowOptions{ title: "BadSize"; width: 0; height: 600 }) {
+	match drv.Open("http://127.0.0.1:8080/", webview.WindowOptions{ title: "BadSize"; width: 0; height: 600 }) {
 		.Ok(_) => t.Fail("zero width must fail")
 		.Err(e) => t.Equal(e.KindName(), "InvalidConfig")
 	}
 	t.Assert(!drv.IsOpen())
+}
+
+@Test
+fun TestNativeSchemeAllowlistAndWindowControls(t: ^testing.Test) {
+	// Spec 50 #16: strict lin://app/... native bridge allowlist
+	match ValidateLaunchUrlWithScheme("lin://app/index.html", false, false) {
+		.Ok(_) => t.Fail("lin:// must fail when allowNativeScheme == false")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	match ValidateLaunchUrlWithScheme("lin://app/index.html", false, true) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("lin://app/index.html must pass, got: " + e.ToString())
+	}
+	match ValidateLaunchUrlWithScheme("lin://app", false, true) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("lin://app must pass, got: " + e.ToString())
+	}
+	let badLin: List[String] = ["lin://evil/index.html", "lin://app@evil/index.html", "lin://app.evil.com/index.html", "lin://app:80/index.html", "lin://app/../secret", "lin://app/%2e%2e/secret", "lin://app/a\\b", "lin://app/%5csecret"]
+	for u in badLin {
+		match ValidateLaunchUrlWithScheme(u, false, true) {
+			.Ok(_) => t.Fail("bad lin:// URL must fail: " + u)
+			.Err(_) => {}
+		}
+	}
+
+	// Spec 50 #10: invalid WindowId, backgroundColorHex, unsupported singleInstance/badge, WindowController graceful errors
+	let drv = NewHeadlessTestDriver(WebViewConfig{
+		useNativeScheme: true
+		backgroundColorHex: "#0F172A"
+		initialHidden: true
+	})
+	t.Equal(drv.WindowId(), "main")
+	match drv.SetWindowId("bad id!") {
+		.Ok(_) => t.Fail("invalid windowId must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	match drv.SetWindowId("settings-1") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("valid windowId failed: " + e.ToString())
+	}
+	t.Equal(drv.WindowId(), "settings-1")
+	match drv.AcquireSingleInstance("com.example.desk") {
+		.Ok(_) => {}
+		.Err(e) => t.Equal(e.KindName(), "Unsupported")
+	}
+	match drv.SetTrayBadge(3) {
+		.Ok(_) => {}
+		.Err(e) => t.Equal(e.KindName(), "Unsupported")
+	}
+	match drv.SetTrayBadge(-1) {
+		.Ok(_) => t.Fail("negative badge must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	match ValidateBackgroundColorHex("#123") {
+		.Ok(_) => t.Fail("invalid hex color must fail")
+		.Err(_) => {}
+	}
+	match drv.Open("lin://app/index.html", webview.WindowOptions{
+		title: "Native"
+		preloadScript: "window.__pre=1;"
+		initialHidden: true
+		backgroundColorHex: "#0F172A"
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Open lin://app failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal((*drv.state).hookLastPreload, "window.__pre=1;")
+	let wc: dyn webview.WindowController = drv
+	match wc.Show() {
+		.Ok(_) => t.Fail("headless Show must return Unsupported")
+		.Err(e) => t.Equal(e.KindName(), "Unsupported")
+	}
+	match wc.Resize(0, 400) {
+		.Ok(_) => t.Fail("zero width Resize must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	drv.Close()
+	drv.Close()
+	t.Equal((*drv.state).hookCloseCalls, 1)
 }

@@ -1,115 +1,115 @@
-# grove-webview 0.2.0 — AI Quick Reference (llms.txt)
+# Lin Programming Language — LLM Reference (lin 0.21.0)
 
-> Thin cross-platform native WebView FFI plugin for `grove.desktop` (WebView2 / WKWebView / WebKit2GTK) built on `dynload`.
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
 
-- Package: `lin-community/grove-webview` `0.2.0` (`lin >=0.20.0`, validated on `0.20.2`); `entry = "src"`.
-- **NOT pure Lin (FFI)**: imports `dynload`, `core.ffi`, `std.ffi`, `std.alloc`, and uses `unsafe`.
-- `lin.toml` dependency (note underscore alias):
-  ```toml
-  [dependencies]
-  "lin-community/grove" = ">=0.3.3"
-  grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.2.0" }
-  ```
-- Errors: `grove.err.GroveError`. Thread lock adapts to `BuildTarget.HAS_THREADS`. Note `grove.desktop.DesktopApp.RunWith` is gated `HAS_NET && HAS_THREADS`.
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
 
-## Platform Backends & Dynamic Libraries
-Candidate resolution order: `cfg.explicitLibraryPath` -> env `GROVE_WEBVIEW_LIB` -> OS defaults.
-- **Windows** (`WebView2`): `WebView2Loader.dll` (+ `user32.dll`, `kernel32.dll`, `ole32.dll`).
-- **macOS** (`WKWebView`): `/usr/lib/libobjc.A.dylib`, `libobjc.A.dylib` (+ `AppKit.framework`, `WebKit.framework`, optional `libSystem.B.dylib` for GCD).
-- **Linux** (`WebKit2GTK`): `libwebkit2gtk-4.1.so.0`, `libwebkit2gtk-4.0.so.0` (+ `libgtk-3.so.0`, optional `libglib-2.0.so.0`, `libgobject-2.0.so.0`).
-- **Non-Windows / non-Unix** (wasm32/js/bare): stub reports `available: false`, `backend: "unsupported"`, returns `GroveErrorKind.Unsupported`.
-- Pair dialogs/tray with `lin-community/dialogs` (`>=0.1.1`) gated by `grove.desktop.Capability.Dialogs`.
+## Module `src`
+Linux WebKit2GTK + GTK3 dynamic loader backend (`libwebkit2gtk-4.1.so.0` -> `4.0.so.0`).
+- `pub const COM_S_OK: I32`
+- `pub const COM_S_FALSE: I32`
+- `pub const COM_E_NOINTERFACE: I32`
+- `pub const COM_E_POINTER: I32`
+- `pub const COM_E_FAIL: I32`
+- `pub const COM_RPC_E_CHANGED_MODE: I32`
+- `pub const COM_COINIT_APARTMENTTHREADED: U32`
+- `pub const COM_HANDLER_ENV: I32`
+- `pub const COM_HANDLER_CTRL: I32`
+- `pub const COM_SLOT_QUERY_INTERFACE: I64`
+- `pub const COM_SLOT_ADD_REF: I64`
+- `pub const COM_SLOT_RELEASE: I64`
+- `pub const COM_SLOT_HANDLER_INVOKE: I64`
+- `pub const WV2_ENV_CREATE_CONTROLLER_SLOT: I64`
+- `pub const WV2_CTRL_PUT_IS_VISIBLE_SLOT: I64`
+- `pub const WV2_CTRL_PUT_BOUNDS_SLOT: I64`
+- `pub const WV2_CTRL_CLOSE_SLOT: I64`
+- `pub const WV2_CTRL_GET_CORE_WEBVIEW2_SLOT: I64`
+- `pub const WV2_CORE_GET_SETTINGS_SLOT: I64`
+- `pub const WV2_CORE_NAVIGATE_SLOT: I64`
+- `pub const WV2_CORE_EXECUTE_SCRIPT_SLOT: I64`
+- `pub const WV2_SETTINGS_PUT_DEVTOOLS_SLOT: I64`
+- `pub struct ComGuid { pub data1: U32 pub data2: U16 pub data3: U16 pub data4: Array[U8,8] }` — 16-byte Windows COM `GUID` / `IID` in exact C-ABI layout.
+- `pub fun GuidIUnknown() -> ComGuid` — Returns `IID_IUnknown` (`{00000000-0000-0000-C000-000000000046}`).
+- `pub fun GuidEnvCompletedHandler() -> ComGuid` — Returns `IID_ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler`
+- `pub fun GuidControllerCompletedHandler() -> ComGuid` — Returns `IID_ICoreWebView2CreateCoreWebView2ControllerCompletedHandler`
+- `pub fun ComSucceeded(hr: I32) -> Bool` — Returns `true` if `hr` indicates COM success (`hr >= 0`).
+- `pub fun ComGuidEqual(a: ComGuid, b: ComGuid) -> Bool` — Compares two `ComGuid` values for byte-for-byte equality.
+- `pub unsafe fun ComGetVtblSlot(comObj: Option[*ffi.CVoid], slotIndex: I64) -> Option[*ffi.CVoid]` — Reads function pointer slot `slotIndex` from a COM object's vtable.
+- `pub unsafe fun ComSafeAddRef(comObj: Option[*ffi.CVoid]) -> U32` — Calls `IUnknown::AddRef` safely on `comObj` (returns `0` on null object/vtable).
+- `pub unsafe fun ComSafeRelease(comObj: Option[*ffi.CVoid]) -> U32` — Calls `IUnknown::Release` safely on `comObj` (returns `0` on null object/vtable).
+- `pub struct ComHandlerVtbl { pub queryInterface: ffi.CFunc[Func(Option[*ffi.CVoid],Option[*ComGuid],Option[*Option[*ffi.CVoid]])->I32] pub addRef: ffi.CFunc[Func(Option[*ffi.CVoid])->U32] pub release: ffi.CFunc[Func(Option[*ffi.CVoid])->U32] pub invoke: ffi.CFunc[Func(Option[*ffi.CVoid],I32,Option[*ffi.CVoid])->I32] }` — C-ABI vtable matching both `IUnknown` (slots 0..2) and WebView2 completion handlers (slot 3).
+- `pub struct ComHandlerObject { pub vtbl: *ComHandlerVtbl pub refCount: I32 pub kind: I32 pub done: I32 pub resultHr: I32 pub ownsOutPtr: I32 pub outPtr: Option[*ffi.CVoid] pub freeCtx: Option[*ffi.CVoid] pub onFree: Option[ffi.CFunc[Func(Option[*ffi.CVoid])->Unit]] }` — Unmanaged COM completion-handler object whose first field (`vtbl`) is strictly at offset 0.
+- `pub fun ComHandlerQueryInterface(selfPtr: Option[*ffi.CVoid], riid: Option[*ComGuid], ppvObject: Option[*Option[*ffi.CVoid]]) -> I32` — `IUnknown::QueryInterface` implementation for `ComHandlerObject`.
+- `pub fun ComHandlerAddRef(selfPtr: Option[*ffi.CVoid]) -> U32` — `IUnknown::AddRef` implementation for `ComHandlerObject`.
+- `pub fun ComHandlerRelease(selfPtr: Option[*ffi.CVoid]) -> U32` — `IUnknown::Release` implementation for `ComHandlerObject`.
+- `pub fun ComHandlerInvoke(selfPtr: Option[*ffi.CVoid], errorCode: I32, createdObj: Option[*ffi.CVoid]) -> I32` — `Invoke(HRESULT, IUnknown*)` implementation for both environment and controller handlers.
+- `pub fun GetComHandlerVtbl() -> Option[*ComHandlerVtbl]`
+- `pub fun AllocComHandler(kind: I32, freeCtx: Option[*ffi.CVoid], onFree: Option[ffi.CFunc[Func(Option[*ffi.CVoid])->Unit]]) -> Option[*ComHandlerObject]` — Allocates a new unmanaged `ComHandlerObject` with initial `refCount = 1`.
+- `pub unsafe fun ComHandlerTakeOutPtr(obj: *ComHandlerObject) -> Option[*ffi.CVoid]` — Transfers ownership of a completed handler's retained `outPtr` to the caller (clearing `ownsOutPtr`
+- `pub struct NativeWebViewDriver { /* private fields */ }` — Native OS WebView driver implementing `grove.webview.WebViewDriver` and `WindowController`.
+- `pub fun ProbeRuntime() -> RuntimeStatus` — Probes the host OS for a usable native WebView runtime using default configuration.
+- `pub fun ProbeRuntimeWith(cfg: WebViewConfig) -> RuntimeStatus` — Probes the host OS for a usable native WebView runtime using `cfg`.
+- `pub fun NativeDriver() -> Result[NativeWebViewDriver,err.GroveError]` — Creates a `NativeWebViewDriver` using default configuration.
+- `pub fun NativeDriverWith(cfg: WebViewConfig) -> Result[NativeWebViewDriver,err.GroveError]` — Creates a `NativeWebViewDriver` using `cfg`.
+- `pub fun NativeWebViewDriver.IsOpen(self) -> Bool` — Returns `true` if the driver currently has an open window and has not been closed.
+- `pub fun NativeWebViewDriver.Backend(self) -> String` — Returns the selected native backend identifier (e.g. `"webview2"`, `"wkwebview"`, `"webkit2gtk"`).
+- `pub fun NativeWebViewDriver.LibraryPath(self) -> String` — Returns the resolved native runtime library path.
+- `pub fun NativeWebViewDriver.AllowHttpsRemote(self) -> Bool` — Returns whether `https://` remote URLs are permitted by this driver's config.
+- `pub fun NativeWebViewDriver.WindowId(self) -> String` — Returns this window's identifier (default `"main"`).
+- `pub fun NativeWebViewDriver.SetWindowId(self, id: String) -> Result[Unit,err.GroveError]` — Assigns a validated identifier to this window (`1..64` ASCII `[A-Za-z0-9._-]`).
+- `pub fun NativeWebViewDriver.SetTrayBadge(self, count: I64) -> Result[Unit,err.GroveError]` — Updates the optional OS tray / dock badge count (returns `.Unsupported` when unavailable).
+- `pub fun NativeWebViewDriver.AcquireSingleInstance(self, appId: String) -> Result[Unit,err.GroveError]` — Attempts to acquire a single-instance OS lock for `appId` (returns `.Unsupported` when unavailable).
+- `pub fun NativeWebViewDriver.Open(self, url: String, opts: webview.WindowOptions) -> Result[Unit,err.GroveError]` — Validates `url`, `opts`, and `cfg` before touching any native API, then opens the window.
+- `pub fun NativeWebViewDriver.EvalJs(self, script: String) -> Result[Unit,err.GroveError]` — Validates and escapes `script`, then evaluates it in the open WebView instance.
+- `pub fun NativeWebViewDriver.Close(self)` — Idempotently closes the WebView window and marks this driver closed. Safe across coroutines.
+- `pub fun NativeWebViewDriver.Show(self) -> Result[Unit,err.GroveError]`
+- `pub fun NativeWebViewDriver.Hide(self) -> Result[Unit,err.GroveError]`
+- `pub fun NativeWebViewDriver.SetTitle(self, title: String) -> Result[Unit,err.GroveError]`
+- `pub fun NativeWebViewDriver.Resize(self, width: I64, height: I64) -> Result[Unit,err.GroveError]`
+- `pub fun NativeWebViewDriver.Minimize(self) -> Result[Unit,err.GroveError]`
+- `pub fun NativeWebViewDriver.Maximize(self) -> Result[Unit,err.GroveError]`
+- `pub fun NativeWebViewDriver.SetFullscreen(self, enabled: Bool) -> Result[Unit,err.GroveError]`
+- `pub struct ComCleanupPlan { pub hasWebView: Bool pub hasController: Bool pub controllerClosed: Bool pub hasEnv: Bool pub hasEnvHandler: Bool pub hasCtrlHandler: Bool pub hasHwnd: Bool pub comOwned: Bool }` — Tracks active Win32/WebView2 resources so failure-path unwinding and `Close()` release
+- `pub fun ComCleanupPlan.Empty() -> ComCleanupPlan`
+- `pub fun ComCleanupPlan.DrainActions(var self) -> List[String]` — Computes the ordered cleanup actions and clears ownership flags idempotently.
+- `pub struct BackendLifecycleState { pub open: Bool pub closed: Bool pub loopRunning: Bool pub mainThreadDispatched: I64 pub releasedWindow: Bool pub releasedWebView: Bool }` — Platform-agnostic lifecycle state guard used to verify open/eval/close ordering and
+- `pub fun BackendLifecycleState.New() -> BackendLifecycleState`
+- `pub fun BackendLifecycleState.MarkOpen(var self, startLoop: Bool) -> Bool`
+- `pub fun BackendLifecycleState.RecordEval(var self, dispatchedToMain: Bool) -> Bool`
+- `pub fun BackendLifecycleState.BeginClose(var self) -> Bool`
+- `pub fun EncodeUtf16LeInto(s: String, out: List[U16]) -> Result[Unit,err.GroveError]` — Encodes a UTF-8 `String` into NUL-terminated UTF-16LE code units in `out`.
+- `pub fun AllocUtf16LeCString(s: String) -> Option[*U16]` — Allocates a NUL-terminated UTF-16LE buffer on the unmanaged heap (free with `std.alloc.Free`).
+- `pub const MAX_DROP_PATH_BYTES: I64` — Maximum allowed drag-and-drop file path length in bytes.
+- `pub fun ValidateLaunchUrlWithScheme(url: String, allowHttpsRemote: Bool, allowNativeScheme: Bool) -> Result[Unit,err.GroveError]` — Validates a launch URL with optional `https://` remote hosts and optional `lin://app/...`
+- `pub fun ValidateLaunchUrl(url: String, allowHttpsRemote: Bool) -> Result[Unit,err.GroveError]` — Validates a URL before passing it to native WebView navigation (original V1 signature,
+- `pub fun ValidateBackgroundColorHex(hex: String) -> Result[Unit,err.GroveError]` — Validates optional CSS hex background color (`""`, `#RRGGBB`, or `#RRGGBBAA`).
+- `pub fun ValidateWindowId(id: String) -> Result[Unit,err.GroveError]` — Validates a window identifier (`1..64` ASCII `[A-Za-z0-9._-]`).
+- `pub fun ValidateDropPath(path: String) -> Result[Unit,err.GroveError]` — Validates a drag-and-drop filesystem path (bounded length, no NUL/control bytes).
+- `pub const VERSION: String` — Package version.
+- `pub const ENV_WEBVIEW_LIB: String` — Environment variable overriding the native WebView shared library path.
+- `pub const MAX_URL_BYTES: I64` — Maximum allowed launch URL length in bytes.
+- `pub const MAX_TITLE_BYTES: I64` — Maximum allowed window title length in bytes.
+- `pub const MAX_USER_AGENT_BYTES: I64` — Maximum allowed custom User-Agent length in bytes.
+- `pub const DEFAULT_MAX_SCRIPT_BYTES: I64` — Default maximum JS eval payload length in bytes (16 MiB).
+- `pub struct WebViewConfig { pub explicitLibraryPath: String pub allowHttpsRemote: Bool pub allowDevTools: Bool pub userAgent: String pub useNativeScheme: Bool pub singleInstance: Bool pub appId: String pub backgroundColorHex: String pub initialHidden: Bool }` — Configuration passed when probing or constructing a `NativeWebViewDriver`.
+- `pub struct RuntimeStatus { pub available: Bool pub backend: String pub libraryPath: String pub detail: String }` — Result of probing the host OS for a usable native WebView runtime.
+- `pub struct WindowInitArgs { pub url: String pub title: String pub width: I64 pub height: I64 pub minWidth: I64 pub minHeight: I64 pub resizable: Bool pub allowDevTools: Bool pub userAgent: String pub preloadScript: String pub initialHidden: Bool pub backgroundColorHex: String pub frameless: Bool pub useNativeScheme: Bool }` — Validated, normalized window initialization arguments ready for a platform backend.
+- `pub fun BackendNameForOs(osName: String) -> String` — Returns the canonical backend name for a normalized OS identifier.
+- `pub fun DefaultLibraryCandidatesForOs(osName: String) -> List[String]` — Returns ordered default native WebView library candidates for `osName`.
+- `pub fun ResolveWebViewCandidates(cfg: WebViewConfig) -> List[String]` — Resolves ordered native WebView library candidates for the current host via `dynload.ResolveCandidates`.
+- `pub fun ResolveWebViewCandidatesForOs(explicitPath: String, osName: String) -> List[String]` — Resolves ordered native WebView library candidates for an explicit OS identifier via `dynload.ResolveCandidates`.
+- `pub fun ContainsNulByte(s: String) -> Bool` — Returns `true` if `s` contains an embedded NUL (`\0`) byte.
+- `pub fun ValidateCStringField(fieldName: String, value: String, maxBytes: I64, rejectControls: Bool) -> Result[Unit,err.GroveError]` — Validates a string bound for a native C API (`title`, `userAgent`, etc.).
+- `pub fun EscapeJsEvalPayload(script: String) -> Result[String,err.GroveError]` — Validates and escapes a JavaScript payload for safe embedding at the native `EvalJs` boundary.
+- `pub fun BuildWindowInitArgs(url: String, opts: webview.WindowOptions, cfg: WebViewConfig) -> Result[WindowInitArgs,err.GroveError]` — Validates launch URL, window options, and config into normalized backend initialization args.
+- `pub fun MapDynError(op: String, e: dynload.DynError) -> err.GroveError` — Maps a `dynload.DynError` to a structured `grove.err.GroveError`.
 
-## Public API
-
-### `src/types.lin`
-- Constants: `VERSION = "0.2.0"`, `ENV_WEBVIEW_LIB = "GROVE_WEBVIEW_LIB"`, `MAX_URL_BYTES = 8192`, `MAX_TITLE_BYTES = 1024`, `MAX_USER_AGENT_BYTES = 2048`, `DEFAULT_MAX_SCRIPT_BYTES = 16777216`.
-- `struct WebViewConfig { explicitLibraryPath: String = ""; allowHttpsRemote: Bool = false; allowDevTools: Bool = false; userAgent: String = "" }`
-- `struct RuntimeStatus { available: Bool; backend: String; libraryPath: String; detail: String }`
-- `struct WindowInitArgs { url; title; width; height; minWidth; minHeight; resizable; allowDevTools; userAgent }`
-- Helpers:
-  - `BackendNameForOs(osName: String) -> String`
-  - `DefaultLibraryCandidatesForOs(osName: String) -> List[String]`
-  - `ResolveWebViewCandidates(cfg: WebViewConfig) -> List[String]`, `ResolveWebViewCandidatesForOs(explicitPath, osName)`
-  - `ContainsNulByte(s: String) -> Bool`
-  - `ValidateCStringField(fieldName, value, maxBytes, rejectControls) -> Unit ! err.GroveError`
-  - `ValidateLaunchUrl(url: String, allowHttpsRemote: Bool) -> Unit ! err.GroveError`
-  - `EscapeJsEvalPayload(script: String) -> String ! err.GroveError`
-  - `BuildWindowInitArgs(url: String, opts: desktop.WindowOptions, cfg: WebViewConfig) -> WindowInitArgs ! err.GroveError`
-  - `MapDynError(op: String, e: dynload.DynError) -> err.GroveError`
-
-### `src/driver.lin`
-- `ProbeRuntime() -> RuntimeStatus`, `ProbeRuntimeWith(cfg: WebViewConfig) -> RuntimeStatus`
-- `NativeDriver() -> NativeWebViewDriver ! err.GroveError`, `NativeDriverWith(cfg: WebViewConfig) -> NativeWebViewDriver ! err.GroveError`
-- `NativeWebViewDriver` implements `grove.desktop.WebViewDriver`:
-  - `.Open(self, url: String, opts: desktop.WindowOptions) -> Unit ! err.GroveError`
-  - `.EvalJs(self, script: String) -> Unit ! err.GroveError`
-  - `.Close(self)` (idempotent, coroutine-safe)
-  - Inspectors: `.IsOpen() -> Bool`, `.Backend() -> String`, `.LibraryPath() -> String`, `.AllowHttpsRemote() -> Bool`.
-
-### `src/lifecycle.lin` & `src/backend_windows_com.lin`
-- `ComCleanupPlan` (`.Empty()`, `.DrainActions()`), `BackendLifecycleState` (`.New()`, `.MarkOpen`, `.RecordEval`, `.BeginClose`), `EncodeUtf16LeInto(s, out)`, `AllocUtf16LeCString(s) -> ?*U16`.
-- Platform-independent C-ABI COM primitives: `ComGuid`, `ComHandlerVtbl`, `ComHandlerObject`, `COM_S_OK`, `COM_E_*`, `WV2_*_SLOT`, `GuidIUnknown`/`GuidEnvCompletedHandler`/`GuidControllerCompletedHandler`, `ComSucceeded`, `ComGuidEqual`, `ComGetVtblSlot`, `ComSafeAddRef`, `ComSafeRelease`, `ComHandlerQueryInterface`/`AddRef`/`Release`/`Invoke`, `GetComHandlerVtbl`, `AllocComHandler`, `ComHandlerTakeOutPtr`.
-
-## Security & Gotcha Rules
-- **`allowHttpsRemote: false` (default)**: `ValidateLaunchUrl` permits **ONLY** `http://127.0.0.1:<port>/...`, `http://localhost:<port>/...`, or `http://[::1]:<port>/...` with **explicit port `1..65535` and no leading zeros** (`:0`, `:080` rejected). Rejects empty, `>8192` B, bytes `<=0x20`/`0x7F`, `@`/`%`/`\` in authority, and `file://`/`javascript:`/`data:`/`vbscript:`/non-loopback `http://`.
-- **`allowHttpsRemote: true`**: additionally allows `https://` with valid hostname or bracketed IPv6 literal and optional valid port.
-- **Field validation**: `title` (`<=1024` B, no NUL), `userAgent` (`<=2048` B, no NUL or ASCII control bytes), `explicitLibraryPath` (`<=8192` B, no NUL), `width/height > 0`, `minWidth/minHeight >= 0`.
-- **`EvalJs` nuance**: validates via `EscapeJsEvalPayload(script)` first (rejects NUL and `> DEFAULT_MAX_SCRIPT_BYTES`, escapes quotes/newlines/`</`/U+2028/U+2029/controls). Headless test hook stores escaped output; **native backends pass the original `script`** so JS syntax executes cleanly.
-- **No native CSP / navigation-intercept hook**: `grove-webview` validates the initial launch URL only; CSP headers are applied by `grove.desktop`'s loopback `grove.web` server via `SecurityHeadersMiddleware()`.
-- **Per-OS parity caveats**:
-  - **macOS (`WKWebView`)**: applies `userAgent`, `minSize`, GCD main-thread dispatch; does **not** apply `allowDevTools`.
-  - **Linux (`WebKit2GTK`)**: uses `gtk_init_check` (fails cleanly without `DISPLAY`), applies both `allowDevTools` and `userAgent`.
-  - **Windows (`WebView2`)**: applies `allowDevTools` and `WM_SIZE` resize bounds; does **not** apply `userAgent`.
-  - **`explicitLibraryPath` caveat**: macOS/Linux load via a temporary local registry when `explicitLibraryPath` is set, while `EvalJs`/`Close` read the global registry.
-- **`Open()` is non-blocking**: returns immediately after showing the window (does not call `gtk_main()` or `NSApplication.run()`).
-- **Close safety**: `Close()` is idempotent; concurrent `Close()` during in-flight `Open()` immediately tears down handles and returns `.InvalidInput`.
-
-## Quick Recipes
-
-### 1. Launch with `grove.desktop` (`RunWith`)
-```lin
-import grove.desktop
-import grove_webview
-
-pub fun Main() {
-	let status = grove_webview.ProbeRuntime()
-	if !status.available {
-		Println("WebView unavailable: " + status.detail)
-		return
-	}
-	let driver = match grove_webview.NativeDriverWith(grove_webview.WebViewConfig{
-		allowHttpsRemote: false
-		allowDevTools: false
-		userAgent: "MyGroveApp/0.1"
-	}) {
-		.Ok(d) => d
-		.Err(e) => {
-			Println("driver error: " + e.ToString())
-			return
-		}
-	}
-	let app = match desktop.DesktopApp.New(desktop.WindowOptions{ title: "My Grove App" }) {
-		.Ok(a) => a
-		.Err(e) => {
-			Println("app error: " + e.ToString())
-			return
-		}
-	}
-	match app.RunWith(driver) {
-		.Ok(_) => Println("launched on backend: " + status.backend)
-		.Err(e) => Println("run error: " + e.ToString())
-	}
-}
-```
-
-### 2. Headless URL & JS Payload Boundary Check
-```lin
-import grove.err
-import grove_webview
-
-fun CheckBoundary(url: String, script: String) -> String ! err.GroveError {
-	try grove_webview.ValidateLaunchUrl(url, false)
-	grove_webview.EscapeJsEvalPayload(script)
-}
-```

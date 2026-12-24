@@ -31,3 +31,31 @@ fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
 	_ = window
 	_ = webView
 }
+
+const WIN_CMD_SHOW: I32 = 1
+const WIN_CMD_HIDE: I32 = 2
+const WIN_CMD_TITLE: I32 = 3
+const WIN_CMD_RESIZE: I32 = 4
+const WIN_CMD_MINIMIZE: I32 = 5
+const WIN_CMD_MAXIMIZE: I32 = 6
+const WIN_CMD_FULLSCREEN: I32 = 7
+
+fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I64, height: I64, flag: Bool) -> Unit ! err.GroveError {
+	_ = window
+	_ = cmd
+	_ = title
+	_ = width
+	_ = height
+	_ = flag
+	.Err(err.GroveError.New(.Unsupported, "webview.window", "native WebView backend is unsupported on this target"))
+}
+
+fun PlatformSetTrayBadge(count: I64) -> Unit ! err.GroveError {
+	_ = count
+	.Err(err.GroveError.New(.Unsupported, "webview.badge", "tray badge is unsupported on this target"))
+}
+
+fun PlatformAcquireSingleInstance(appId: String) -> Unit ! err.GroveError {
+	_ = appId
+	.Err(err.GroveError.New(.Unsupported, "webview.single_instance", "single-instance lock is unsupported on this target"))
+}

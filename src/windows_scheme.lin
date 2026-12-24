@@ -1,0 +1,60 @@
+//! Windows WebView2 window controller & optional scheme/single-instance extensions (`grove-webview@0.3.0`).
+
+@file:When(BuildTarget.OS == .Windows)
+
+import core.ffi
+import grove.err
+
+const WIN_CMD_SHOW: I32 = 1
+const WIN_CMD_HIDE: I32 = 2
+const WIN_CMD_TITLE: I32 = 3
+const WIN_CMD_RESIZE: I32 = 4
+const WIN_CMD_MINIMIZE: I32 = 5
+const WIN_CMD_MAXIMIZE: I32 = 6
+const WIN_CMD_FULLSCREEN: I32 = 7
+
+fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I64, height: I64, flag: Bool) -> Unit ! err.GroveError {
+	let hwnd = match window {
+		.Some(h) => h
+		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.windows.window", "window handle is not open"))
+	}
+	let api = match GetWindowsRegistry().Current() {
+		.Some(a) => a
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.window", "Windows runtime not loaded"))
+	}
+	if cmd == WIN_CMD_SHOW || cmd == WIN_CMD_HIDE || cmd == WIN_CMD_MINIMIZE || cmd == WIN_CMD_MAXIMIZE {
+		let showSym = match api.showWindow {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.window", "missing user32.ShowWindow"))
+		}
+		// SW_HIDE=0, SW_MAXIMIZE=3, SW_SHOW=5, SW_MINIMIZE=6
+		let sw: I32 = if cmd == WIN_CMD_SHOW {
+			5
+		} else if cmd == WIN_CMD_HIDE {
+			0
+		} else if cmd == WIN_CMD_MINIMIZE {
+			6
+		} else {
+			3
+		}
+		let showFn = showSym.AsFunc[(*ffi.CVoid, I32) -> I32]()
+		// SAFETY: `hwnd` is a valid live Win32 HWND owned by this driver instance.
+		_ = unsafe { showFn.Call(hwnd, sw) }
+		return .Ok(.())
+	}
+	_ = title
+	_ = width
+	_ = height
+	_ = flag
+	.Err(err.GroveError.New(.Unsupported, "webview.windows.window", "optional Win32 window control symbol unavailable"))
+}
+
+fun PlatformSetTrayBadge(count: I64) -> Unit ! err.GroveError {
+	_ = count
+	.Err(err.GroveError.New(.Unsupported, "webview.windows.badge", "tray badge symbol unavailable"))
+}
+
+fun PlatformAcquireSingleInstance(appId: String) -> Unit ! err.GroveError {
+	_ = appId
+	.Err(err.GroveError.New(.Unsupported, "webview.windows.single_instance", "single-instance mutex symbol unavailable"))
+}

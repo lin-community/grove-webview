@@ -1,6 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
-import grove.desktop
+import grove.webview
 import std.testing
 
 @Bench
@@ -34,7 +34,7 @@ fun BenchResolveWebViewCandidates(b: ^testing.Bench) {
 
 @Bench
 fun BenchBuildWindowInitArgs(b: ^testing.Bench) {
-	let opts = desktop.WindowOptions{
+	let opts = webview.WindowOptions{
 		title: "Grove Desktop"
 		width: 1280
 		height: 800
@@ -72,6 +72,21 @@ fun BenchEscapeJsEvalPayload(b: ^testing.Bench) {
 		match EscapeJsEvalPayload(s) {
 			.Ok(escaped) => b.Keep(escaped.Len())
 			.Err(_) => b.Keep(-1)
+		}
+	})
+}
+
+@Bench
+fun BenchValidateLaunchUrlWithScheme(b: ^testing.Bench) {
+	let urls: List[String] = ["lin://app/index.html", "lin://app/assets/app.js", "http://127.0.0.1:8080/", "http://localhost:5173/app"]
+	let idx = box 0
+	b.Iter(() => {
+		let cur = *idx
+		*idx = cur + 1
+		let u = urls[cur & 3]
+		match ValidateLaunchUrlWithScheme(u, false, true) {
+			.Ok(_) => b.Keep(1)
+			.Err(_) => b.Keep(0)
 		}
 	})
 }

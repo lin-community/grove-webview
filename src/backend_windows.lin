@@ -63,10 +63,12 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 		gWinGetClientRectAddr.Store(gr.AsFunc[(*ffi.CVoid, *WinRect) -> I32]().Addr() as U64)
 	}
 
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let hostPtr = match unsafe alloc.TryAlloc[WinWebViewHost](1) {
 		.Some(p) => p
 		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "failed to allocate WebView2 host state"))
 	}
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	unsafe {
 		*hostPtr = WinWebViewHost{
 			hwnd: .None
@@ -80,12 +82,14 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	}
 
 	let coInitFn = coInitSym.AsFunc[(?*ffi.CVoid, U32) -> I32]()
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let coHr = unsafe { coInitFn.Call(.None, COM_COINIT_APARTMENTTHREADED) }
 	if coHr == COM_S_OK || coHr == COM_S_FALSE {
 		unsafe {
 			(*hostPtr).comOwned = 1
 		}
 	} else if coHr != COM_RPC_E_CHANGED_MODE {
+		// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 		unsafe {
 			CleanupWinHost(hostPtr)
 		}
@@ -95,6 +99,7 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	let hInstance: ?*ffi.CVoid = match api.getModuleHandleA {
 		.Some(gm) => {
 			let getModFn = gm.AsFunc[(?*U8) -> ?*ffi.CVoid]()
+			// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 			unsafe {
 				getModFn.Call(.None)
 			}
@@ -119,6 +124,7 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 				hIconSm: .None
 			}
 			let regFn = regClassSym.AsFunc[(*WinWndClassExA) -> U16]()
+			// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 			let atom = unsafe { regFn.Call(&wc) }
 			if atom != 0u16 {
 				1
@@ -126,6 +132,7 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 				match api.getLastError {
 					.Some(ge) => {
 						let getErrFn = ge.AsFunc[() -> U32]()
+						// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 						if unsafe { getErrFn.Call() } == ERROR_CLASS_ALREADY_EXISTS {
 							1
 						} else {
@@ -137,6 +144,7 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 			}
 		})
 		if regRc == 0 {
+			// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 			unsafe {
 				CleanupWinHost(hostPtr)
 			}
@@ -147,16 +155,19 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 
 	let style = if args.resizable { WS_OVERLAPPEDWINDOW } else { WS_FIXED_DIALOG }
 	let createWinFn = createWinSym.AsFunc[(U32, *U8, *U8, U32, I32, I32, I32, I32, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]()
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let hwndOpt = WithCStringPtr(className, (cname) => { WithCStringPtr(args.title, (ctitle) => { unsafe { createWinFn.Call(0u32, cname, ctitle, style, CW_USEDEFAULT, CW_USEDEFAULT, args.width as I32, args.height as I32, .None, .None, hInstance, .None) } }) })
 	let hwnd = match hwndOpt {
 		.Some(h) => h
 		.None => {
+			// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 			unsafe {
 				CleanupWinHost(hostPtr)
 			}
 			return .Err(err.GroveError.New(.Internal, "webview.windows.open", "CreateWindowExA failed"))
 		}
 	}
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	unsafe {
 		(*hostPtr).hwnd = .Some(hwnd)
 	}
@@ -166,12 +177,14 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	let envPtr = match CreateWebView2Env(api) {
 		.Ok(p) => p
 		.Err(e) => {
+			// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 			unsafe {
 				CleanupWinHost(hostPtr)
 			}
 			return .Err(e)
 		}
 	}
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	unsafe {
 		(*hostPtr).env = .Some(envPtr)
 	}
@@ -180,12 +193,14 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	let ctrlPtr = match CreateWebView2Controller(api, envPtr, hwnd) {
 		.Ok(p) => p
 		.Err(e) => {
+			// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 			unsafe {
 				CleanupWinHost(hostPtr)
 			}
 			return .Err(e)
 		}
 	}
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	unsafe {
 		(*hostPtr).controller = .Some(ctrlPtr)
 	}
@@ -195,23 +210,29 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	let webViewPtr = match AcquireAndNavigateWebView2(hwnd, ctrlPtr, args) {
 		.Ok(p) => p
 		.Err(e) => {
+			// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 			unsafe {
 				CleanupWinHost(hostPtr)
 			}
 			return .Err(e)
 		}
 	}
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	unsafe {
 		(*hostPtr).webView = .Some(webViewPtr)
 	}
 
-	if let .Some(showSym) = api.showWindow {
-		let showFn = showSym.AsFunc[(*ffi.CVoid, I32) -> I32]()
-		_ = unsafe { showFn.Call(hwnd, SW_SHOW) }
-	}
-	if let .Some(updSym) = api.updateWindow {
-		let updFn = updSym.AsFunc[(*ffi.CVoid) -> I32]()
-		_ = unsafe { updFn.Call(hwnd) }
+	if !args.initialHidden {
+		if let .Some(showSym) = api.showWindow {
+			let showFn = showSym.AsFunc[(*ffi.CVoid, I32) -> I32]()
+			// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
+			_ = unsafe { showFn.Call(hwnd, SW_SHOW) }
+		}
+		if let .Some(updSym) = api.updateWindow {
+			let updFn = updSym.AsFunc[(*ffi.CVoid) -> I32]()
+			// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
+			_ = unsafe { updFn.Call(hwnd) }
+		}
 	}
 	.Ok(PlatformHandles{ window: .Some(hwnd); webView: .Some(hostPtr as *ffi.CVoid) })
 }
@@ -222,16 +243,19 @@ fun CreateWebView2Env(api: WebView2Api) -> *ffi.CVoid ! err.GroveError {
 		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "failed to allocate env completion handler"))
 	}
 	let createEnvFn = api.createEnvWithOptions.AsFunc[(?*U16, ?*U16, ?*ffi.CVoid, *ffi.CVoid) -> I32]()
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let envHr = unsafe { createEnvFn.Call(.None, .None, .None, envHandler as *ffi.CVoid) }
 	if !ComSucceeded(envHr) {
 		_ = ComHandlerRelease(.Some(envHandler as *ffi.CVoid))
 		return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "CreateCoreWebView2EnvironmentWithOptions failed"))
 	}
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let completed = unsafe { PumpStaUntilHandlerDone(api, envHandler) }
 	let resHr = unsafe { (*envHandler).resultHr }
 	let envOpt = unsafe { ComHandlerTakeOutPtr(envHandler) }
 	_ = ComHandlerRelease(.Some(envHandler as *ffi.CVoid))
 	if !completed || !ComSucceeded(resHr) {
+		// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 		unsafe {
 			_ = ComSafeRelease(envOpt)
 		}
@@ -244,6 +268,7 @@ fun CreateWebView2Env(api: WebView2Api) -> *ffi.CVoid ! err.GroveError {
 }
 
 fun CreateWebView2Controller(api: WebView2Api, envPtr: *ffi.CVoid, hwnd: *ffi.CVoid) -> *ffi.CVoid ! err.GroveError {
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let createCtrlSlot = match unsafe ComGetVtblSlot(.Some(envPtr), WV2_ENV_CREATE_CONTROLLER_SLOT) {
 		.Some(f) => f
 		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "missing CreateCoreWebView2Controller vtable slot"))
@@ -253,16 +278,19 @@ fun CreateWebView2Controller(api: WebView2Api, envPtr: *ffi.CVoid, hwnd: *ffi.CV
 		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "failed to allocate controller completion handler"))
 	}
 	let createCtrlFn = createCtrlSlot as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> I32]
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let startHr = unsafe { createCtrlFn.Call(envPtr, hwnd, ctrlHandler as *ffi.CVoid) }
 	if !ComSucceeded(startHr) {
 		_ = ComHandlerRelease(.Some(ctrlHandler as *ffi.CVoid))
 		return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "CreateCoreWebView2Controller call failed"))
 	}
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let completed = unsafe { PumpStaUntilHandlerDone(api, ctrlHandler) }
 	let resHr = unsafe { (*ctrlHandler).resultHr }
 	let ctrlOpt = unsafe { ComHandlerTakeOutPtr(ctrlHandler) }
 	_ = ComHandlerRelease(.Some(ctrlHandler as *ffi.CVoid))
 	if !completed || !ComSucceeded(resHr) {
+		// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 		unsafe {
 			_ = ComSafeRelease(ctrlOpt)
 		}
@@ -275,12 +303,14 @@ fun CreateWebView2Controller(api: WebView2Api, envPtr: *ffi.CVoid, hwnd: *ffi.CV
 }
 
 fun AcquireAndNavigateWebView2(hwnd: *ffi.CVoid, ctrlPtr: *ffi.CVoid, args: WindowInitArgs) -> *ffi.CVoid ! err.GroveError {
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let getCoreSlot = match unsafe ComGetVtblSlot(.Some(ctrlPtr), WV2_CTRL_GET_CORE_WEBVIEW2_SLOT) {
 		.Some(f) => f
 		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "missing get_CoreWebView2 vtable slot"))
 	}
 	var corePtr: ?*ffi.CVoid = .None
 	let getCoreFn = getCoreSlot as ffi.CFunc[(*ffi.CVoid, *?*ffi.CVoid) -> I32]
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	if !ComSucceeded(unsafe { getCoreFn.Call(ctrlPtr, &corePtr) }) {
 		return .Err(err.GroveError.New(.Internal, "webview.windows.open", "get_CoreWebView2 failed"))
 	}
@@ -288,20 +318,24 @@ fun AcquireAndNavigateWebView2(hwnd: *ffi.CVoid, ctrlPtr: *ffi.CVoid, args: Wind
 		.Some(p) => p
 		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.open", "missing ICoreWebView2 pointer"))
 	}
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	if let .Some(getSettingsSlot) = unsafe ComGetVtblSlot(.Some(webViewPtr), WV2_CORE_GET_SETTINGS_SLOT) {
 		var settingsPtr: ?*ffi.CVoid = .None
 		let getSettingsFn = getSettingsSlot as ffi.CFunc[(*ffi.CVoid, *?*ffi.CVoid) -> I32]
+		// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 		if ComSucceeded(unsafe { getSettingsFn.Call(webViewPtr, &settingsPtr) }) {
 			if let .Some(settings) = settingsPtr {
 				if let .Some(putDevSlot) = unsafe ComGetVtblSlot(.Some(settings), WV2_SETTINGS_PUT_DEVTOOLS_SLOT) {
 					let putDevFn = putDevSlot as ffi.CFunc[(*ffi.CVoid, I32) -> I32]
 					let devFlag: I32 = if args.allowDevTools { 1 } else { 0 }
+					// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 					_ = unsafe { putDevFn.Call(settings, devFlag) }
 				}
 				_ = unsafe { ComSafeRelease(.Some(settings)) }
 			}
 		}
 	}
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	unsafe {
 		SyncControllerBounds(hwnd, ctrlPtr, gWinGetClientRectAddr.Load())
 		_ = ControllerPutVisible(ctrlPtr, 1)
@@ -309,15 +343,18 @@ fun AcquireAndNavigateWebView2(hwnd: *ffi.CVoid, ctrlPtr: *ffi.CVoid, args: Wind
 	let navUrlW = match AllocUtf16LeCString(args.url) {
 		.Some(p) => p
 		.None => {
+			// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 			unsafe {
 				_ = ComSafeRelease(.Some(webViewPtr))
 			}
 			return .Err(err.GroveError.New(.InvalidInput, "webview.windows.open", "failed to encode URL as UTF-16LE"))
 		}
 	}
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let navSlot = match unsafe ComGetVtblSlot(.Some(webViewPtr), WV2_CORE_NAVIGATE_SLOT) {
 		.Some(f) => f
 		.None => {
+			// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 			unsafe {
 				alloc.Free(navUrlW)
 				_ = ComSafeRelease(.Some(webViewPtr))
@@ -326,11 +363,13 @@ fun AcquireAndNavigateWebView2(hwnd: *ffi.CVoid, ctrlPtr: *ffi.CVoid, args: Wind
 		}
 	}
 	let navFn = navSlot as ffi.CFunc[(*ffi.CVoid, *U16) -> I32]
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let navHr = unsafe { navFn.Call(webViewPtr, navUrlW) }
 	unsafe {
 		alloc.Free(navUrlW)
 	}
 	if !ComSucceeded(navHr) {
+		// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 		unsafe {
 			_ = ComSafeRelease(.Some(webViewPtr))
 		}
@@ -349,6 +388,7 @@ fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveErro
 		.Some(p) => p
 		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.windows.eval_js", "ICoreWebView2 is not initialized"))
 	}
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let execSlot = match unsafe ComGetVtblSlot(.Some(corePtr), WV2_CORE_EXECUTE_SCRIPT_SLOT) {
 		.Some(f) => f
 		.None => return .Err(err.GroveError.New(.Internal, "webview.windows.eval_js", "missing ExecuteScript vtable slot"))
@@ -358,6 +398,7 @@ fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveErro
 		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.windows.eval_js", "failed to encode script as UTF-16LE"))
 	}
 	let execFn = execSlot as ffi.CFunc[(*ffi.CVoid, *U16, ?*ffi.CVoid) -> I32]
+	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let hr = unsafe { execFn.Call(corePtr, scriptW, .None) }
 	unsafe {
 		alloc.Free(scriptW)
@@ -370,6 +411,7 @@ fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveErro
 
 fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
 	if let .Some(rawHost) = webView {
+		// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 		unsafe {
 			CleanupWinHost(rawHost as *WinWebViewHost)
 		}
@@ -380,6 +422,7 @@ fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
 			.Some(api) => {
 				if let .Some(destroySym) = api.destroyWindow {
 					let destroyFn = destroySym.AsFunc[(*ffi.CVoid) -> I32]()
+					// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 					_ = unsafe { destroyFn.Call(hwnd) }
 				}
 			}

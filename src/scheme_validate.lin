@@ -1,0 +1,316 @@
+//! Zero-allocation URL/scheme validation (`http://` loopback, optional `https://`, and
+//! optional `lin://app/...` native bridge scheme), color hex checks, and drop-path guards.
+
+import grove.err
+
+/// Maximum allowed drag-and-drop file path length in bytes.
+pub const MAX_DROP_PATH_BYTES: I64 = 4096
+
+@NoGC
+fun AsciiLowerByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' {
+		b + 32u8
+	} else {
+		b
+	}
+}
+
+@NoGC
+fun SliceEqualsAsciiLower(bs: Slice[U8], start: I64, end: I64, lowerLit: Slice[U8]) -> Bool {
+	let len = end - start
+	if len != lowerLit.Len() { return false }
+	var i: I64 = 0
+	for i < len {
+		if AsciiLowerByte(bs[start + i]) != lowerLit[i] { return false }
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun ParsePortSlice(bs: Slice[U8], start: I64, end: I64) -> I64 {
+	let len = end - start
+	if len == 0 || len > 5 { return -1 }
+	if bs[start] == b'0' { return -1 }
+	var acc: I64 = 0
+	var i = start
+	for i < end {
+		let b = bs[i]
+		if b < b'0' || b > b'9' { return -1 }
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if acc < 1 || acc > 65535 { return -1 }
+	acc
+}
+
+@NoGC
+fun IsValidRemoteHostChar(b: U8) -> Bool {
+	b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'.' || b == b'-'
+}
+
+@NoGC
+fun IsValidIpv6Char(b: U8) -> Bool {
+	b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F' || b == b':' || b == b'.'
+}
+
+@NoGC
+fun IsValidRemoteHost(bs: Slice[U8], start: I64, end: I64) -> Bool {
+	let len = end - start
+	if len == 0 { return false }
+	if bs[start] == b'.' || bs[end - 1] == b'.' || bs[start] == b'-' || bs[end - 1] == b'-' {
+		return false
+	}
+	var prevDot = false
+	var prevDash = false
+	var i = start
+	for i < end {
+		let b = bs[i]
+		if !IsValidRemoteHostChar(b) { return false }
+		if b == b'.' {
+			if prevDot || prevDash { return false }
+			prevDot = true
+			prevDash = false
+		} else if b == b'-' {
+			if prevDot { return false }
+			prevDot = false
+			prevDash = true
+		} else {
+			prevDot = false
+			prevDash = false
+		}
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun IsValidBracketedIpv6Host(bs: Slice[U8], start: I64, closeIdx: I64) -> Bool {
+	if closeIdx <= start + 1 { return false }
+	var i = start + 1
+	for i < closeIdx {
+		if !IsValidIpv6Char(bs[i]) { return false }
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun PathHasTraversalOrBackslash(bs: Slice[U8], start: I64, end: I64) -> Bool {
+	var i = start
+	for i < end {
+		let b = bs[i]
+		if b == b'\\' { return true }
+		if b == b'.' && i + 1 < end && bs[i + 1] == b'.' { return true }
+		if b == b'%' && i + 2 < end {
+			let h1 = AsciiLowerByte(bs[i + 1])
+			let h2 = AsciiLowerByte(bs[i + 2])
+			// Reject %2e (dot), %5c (backslash), %00 (NUL)
+			if h1 == b'2' && h2 == b'e' || h1 == b'5' && h2 == b'c' || h1 == b'0' && h2 == b'0' {
+				return true
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+/// Validates a launch URL with optional `https://` remote hosts and optional `lin://app/...`
+/// zero-port native bridge scheme.
+///
+/// Clean valid URLs perform zero heap allocations (`0 B/op`, `0 allocs/op`).
+pub fun ValidateLaunchUrlWithScheme(url: String, allowHttpsRemote: Bool, allowNativeScheme: Bool) -> Unit ! err.GroveError {
+	let bs = url.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL must not be empty"))
+	}
+	if n > MAX_URL_BYTES {
+		return .Err(err.GroveError.New(.LimitExceeded, "webview.url", "launch URL exceeds maximum length"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b <= 0x20u8 || b == 0x7Fu8 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL must not contain whitespace or control bytes"))
+		}
+		i += 1
+	}
+	var colonIdx: I64 = -1
+	i = 0
+	for i < n {
+		if bs[i] == b':' {
+			colonIdx = i
+			break
+		}
+		i += 1
+	}
+	if colonIdx <= 0 {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL is missing a valid scheme"))
+	}
+	let isHttp = SliceEqualsAsciiLower(bs, 0, colonIdx, b"http")
+	let isHttps = SliceEqualsAsciiLower(bs, 0, colonIdx, b"https")
+	let isLin = SliceEqualsAsciiLower(bs, 0, colonIdx, b"lin")
+	if !isHttp && !isHttps && !isLin {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "unsupported URL scheme"))
+	}
+	if isHttps && !allowHttpsRemote {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "https remote URLs are disabled"))
+	}
+	if isLin && !allowNativeScheme {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "lin:// native scheme is disabled"))
+	}
+	if colonIdx + 3 > n || bs[colonIdx + 1] != b'/' || bs[colonIdx + 2] != b'/' {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL must use '://' authority syntax"))
+	}
+	let authStart = colonIdx + 3
+	var authEnd = n
+	i = authStart
+	for i < n {
+		let b = bs[i]
+		if b == b'/' || b == b'?' || b == b'#' {
+			authEnd = i
+			break
+		}
+		if b == b'@' || b == b'%' || b == b'\\' {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL authority must not contain userinfo, '%', or '\\'"))
+		}
+		i += 1
+	}
+	if authEnd <= authStart {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL authority must not be empty"))
+	}
+	if isLin {
+		// Strict native bridge allowlist: exact host `lin://app` (no port, no subdomains, no traversal).
+		if !SliceEqualsAsciiLower(bs, authStart, authEnd, b"app") {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "lin:// scheme only allows exact host 'app'"))
+		}
+		if PathHasTraversalOrBackslash(bs, authEnd, n) {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "lin://app path must not contain traversal or backslash"))
+		}
+		return .Ok(.())
+	}
+	var hostStart = authStart
+	var hostEnd = authEnd
+	var port: I64 = -1
+	var hasPort = false
+	if bs[authStart] == b'[' {
+		var closeIdx: I64 = -1
+		i = authStart + 1
+		for i < authEnd {
+			if bs[i] == b']' {
+				closeIdx = i
+				break
+			}
+			i += 1
+		}
+		if closeIdx < 0 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "unclosed IPv6 host bracket"))
+		}
+		hostEnd = closeIdx + 1
+		if hostEnd < authEnd {
+			if bs[hostEnd] != b':' {
+				return .Err(err.GroveError.New(.InvalidInput, "webview.url", "invalid characters after IPv6 host"))
+			}
+			hasPort = true
+			port = ParsePortSlice(bs, hostEnd + 1, authEnd)
+			if port < 0 {
+				return .Err(err.GroveError.New(.InvalidInput, "webview.url", "invalid URL port"))
+			}
+		}
+	} else {
+		var authColon: I64 = -1
+		i = authStart
+		for i < authEnd {
+			if bs[i] == b':' {
+				if authColon >= 0 {
+					return .Err(err.GroveError.New(.InvalidInput, "webview.url", "unexpected extra ':' in host"))
+				}
+				authColon = i
+			}
+			i += 1
+		}
+		if authColon >= 0 {
+			hostEnd = authColon
+			hasPort = true
+			port = ParsePortSlice(bs, authColon + 1, authEnd)
+			if port < 0 {
+				return .Err(err.GroveError.New(.InvalidInput, "webview.url", "invalid URL port"))
+			}
+		}
+	}
+	if hostEnd <= hostStart {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.url", "launch URL host must not be empty"))
+	}
+	if isHttp {
+		let isLoopback = SliceEqualsAsciiLower(bs, hostStart, hostEnd, b"127.0.0.1") || SliceEqualsAsciiLower(bs, hostStart, hostEnd, b"localhost") || SliceEqualsAsciiLower(bs, hostStart, hostEnd, b"[::1]")
+		if !isLoopback {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "http URLs must target loopback (127.0.0.1, localhost, or [::1])"))
+		}
+		if !hasPort || port < 1 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "loopback http URL must include an explicit port"))
+		}
+		return .Ok(.())
+	}
+	if bs[hostStart] == b'[' {
+		if !IsValidBracketedIpv6Host(bs, hostStart, hostEnd - 1) {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "invalid IPv6 host in https URL"))
+		}
+	} else {
+		if !IsValidRemoteHost(bs, hostStart, hostEnd) {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.url", "invalid host in https URL"))
+		}
+	}
+	.Ok(.())
+}
+
+/// Validates a URL before passing it to native WebView navigation (original V1 signature,
+/// `allowNativeScheme == false`).
+pub fun ValidateLaunchUrl(url: String, allowHttpsRemote: Bool) -> Unit ! err.GroveError {
+	ValidateLaunchUrlWithScheme(url, allowHttpsRemote, false)
+}
+
+@NoGC
+fun IsHexByte(b: U8) -> Bool {
+	b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F'
+}
+
+/// Validates optional CSS hex background color (`""`, `#RRGGBB`, or `#RRGGBBAA`).
+pub fun ValidateBackgroundColorHex(hex: String) -> Unit ! err.GroveError {
+	let n = hex.Len()
+	if n == 0 { return .Ok(.()) }
+	if n != 7 && n != 9 || hex.ByteAt(0) != b'#' {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.color", "backgroundColorHex must be #RRGGBB or #RRGGBBAA"))
+	}
+	var i: I64 = 1
+	for i < n {
+		if !IsHexByte(hex.ByteAt(i)) {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.color", "backgroundColorHex contains invalid hex digit"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates a window identifier (`1..64` ASCII `[A-Za-z0-9._-]`).
+pub fun ValidateWindowId(id: String) -> Unit ! err.GroveError {
+	let n = id.Len()
+	if n == 0 || n > 64 {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.window_id", "windowId must be 1..64 bytes"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = id.ByteAt(i)
+		let ok = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'-' || b == b'.'
+		if !ok {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.window_id", "invalid character in windowId"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates a drag-and-drop filesystem path (bounded length, no NUL/control bytes).
+pub fun ValidateDropPath(path: String) -> Unit ! err.GroveError {
+	ValidateCStringField("dropPath", path, MAX_DROP_PATH_BYTES, true)
+}

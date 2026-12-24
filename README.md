@@ -1,8 +1,8 @@
 # grove-webview
 
-Thin cross-platform native WebView **FFI plugin** for [`grove.desktop`](https://github.com/lin-community/grove) built on [`dynload`](https://github.com/lin-community/dynload) and `std.ffi` for [Lin](https://github.com/linlang-dev/lin) (`>= 0.20.0`).
+Thin cross-platform native WebView **FFI plugin** for [`grove.webview`](https://github.com/lin-community/grove) built on [`dynload`](https://github.com/lin-community/dynload) and `std.ffi` for [Lin](https://github.com/linlang-dev/lin) (`>= 0.21.0`).
 
-> **Note:** This package is an **FFI plugin** (not `[pure]`). All pure-Lin desktop shell logic — routing, fail-closed capability allowlists, 256-bit launch-token security, IPC dispatch, and headless mock testing — stays inside `grove.desktop`.
+> **Note:** This package is an **FFI plugin** (not `[pure]`). All pure-Lin desktop shell logic — routing, fail-closed capability allowlists, 256-bit launch-token security, IPC dispatch, and headless mock testing — stays inside `grove.webview`.
 
 ## Features
 
@@ -17,10 +17,10 @@ Thin cross-platform native WebView **FFI plugin** for [`grove.desktop`](https://
   - Rejects embedded NUL bytes in `title`, `url`, `userAgent`, `explicitLibraryPath`, and JS scripts (and rejects control bytes/CRLF in `userAgent`).
   - `EscapeJsEvalPayload` rejects NUL / oversized scripts and escapes `\`, `"`, `'`, `\r`, `\n`, `\t`, `</`, U+2028/U+2029, and remaining ASCII control bytes (zero-allocation fast path when clean).
 - **Concurrency & Lifecycle**:
-  - `NativeWebViewDriver` implements `grove.desktop.WebViewDriver` (`Open`, `EvalJs`, `Close`) plus `IsOpen`, `Backend`, `LibraryPath`, `AllowHttpsRemote`.
+  - `NativeWebViewDriver` implements `grove.webview.WebViewDriver` (`Open`, `EvalJs`, `Close`) plus `IsOpen`, `Backend`, `LibraryPath`, `AllowHttpsRemote`.
   - Heap-boxed state paired with a `Channel[Bool](1)` lock; `Close()` is idempotent and coroutine-safe.
 - **Paired with `dialogs@0.1.1`**:
-  - File open/save pickers, folder pickers, message boxes, desktop notifications, and system tray icons are intentionally **not** duplicated here. Register command handlers in `grove.desktop` that call `lin-community/dialogs` (`>= 0.1.1`) gated by `Capability.Dialogs`.
+  - File open/save pickers, folder pickers, message boxes, desktop notifications, and system tray icons are intentionally **not** duplicated here. Register command handlers in `grove.webview` that call `lin-community/dialogs` (`>= 0.1.1`) gated by `Capability.Dialogs`.
 
 ## Quick Start
 
@@ -31,7 +31,7 @@ grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.2.0" }
 ```
 
 ```lin
-import grove.desktop
+import grove.webview
 import grove_webview
 
 fun Main() {
@@ -51,7 +51,7 @@ fun Main() {
 			return
 		}
 	}
-	let app = match desktop.DesktopApp.New(desktop.WindowOptions{ title: "My Grove App" }) {
+	let app = match webview.WebViewApp.New(webview.WindowOptions{ title: "My Grove App" }) {
 		.Ok(a) => a
 		.Err(e) => {
 			println("app error: " + e.ToString())
@@ -76,7 +76,7 @@ fun Main() {
   - `NativeDriverWith(cfg: WebViewConfig) -> NativeWebViewDriver ! err.GroveError`
   - `ValidateLaunchUrl(url: String, allowHttpsRemote: Bool) -> Unit ! err.GroveError`
   - `EscapeJsEvalPayload(script: String) -> String ! err.GroveError`
-  - `BuildWindowInitArgs(url: String, opts: desktop.WindowOptions, cfg: WebViewConfig) -> WindowInitArgs ! err.GroveError`
+  - `BuildWindowInitArgs(url: String, opts: webview.WindowOptions, cfg: WebViewConfig) -> WindowInitArgs ! err.GroveError`
   - `ResolveWebViewCandidates(cfg: WebViewConfig) -> List[String]`
   - `ResolveWebViewCandidatesForOs(explicitPath: String, osName: String) -> List[String]`
   - `BackendNameForOs(osName: String) -> String`
@@ -84,7 +84,7 @@ fun Main() {
   - `ContainsNulByte(s: String) -> Bool`
   - `ValidateCStringField(fieldName: String, value: String, maxBytes: I64, rejectControls: Bool) -> Unit ! err.GroveError`
   - `MapDynError(op: String, e: dynload.DynError) -> err.GroveError`
-- `NativeWebViewDriver` methods (`impl grove.desktop.WebViewDriver`): `Open(self, url, opts)`, `EvalJs(self, script)`, `Close(self)`, `IsOpen(self)`, `Backend(self)`, `LibraryPath(self)`, `AllowHttpsRemote(self)`.
+- `NativeWebViewDriver` methods (`impl grove.webview.WebViewDriver`): `Open(self, url, opts)`, `EvalJs(self, script)`, `Close(self)`, `IsOpen(self)`, `Backend(self)`, `LibraryPath(self)`, `AllowHttpsRemote(self)`.
 
 ## Performance Baselines
 
@@ -114,7 +114,7 @@ lin test --no-cache --race -v .   # Linux/macOS
 - **FFI Plugin Boundary**: Because this package loads OS WebView shared libraries via `dynload` and `std.ffi`, it is **not** a `[pure]` package and does not run native WebViews on `wasm32` / `js` / `bare` targets (those targets compile cleanly via `backend_stub.lin` and report `available: false` / `.Unsupported`).
 - **Windows WebView2 COM Host & STA Pump (`0.2.0`)**: `backend_windows_com.lin` + `backend_windows_win32.lin` + `backend_windows.lin` implement a C-ABI `IUnknown` + WebView2 completion-handler vtable, UTF-16LE `LPCWSTR` encoder, Win32 STA message pump, `ExecuteScript`, and reverse-order cleanup on every failure path. Automated tests verify COM vtable ABI layout, `QueryInterface`/`AddRef`/`Release` refcounting, `Invoke` dispatch, error-path cleanup order, and UTF-16LE encoding headlessly; interactive GUI smoke testing with the Evergreen WebView2 Runtime is recommended on a real Windows desktop.
 - **macOS / Linux Lifecycle & Headless CI**: `backend_macos.lin` (`NSApplication` + `NSWindow` + `WKWebView` with GCD main-thread dispatch and deterministic `Close()` release) and `backend_linux.lin` (`WebKit2GTK` + `GTK3` with `gtk_init_check`, `destroy` → safe `gtk_main_quit`, and `g_idle_add` JS/close dispatch) compile and probe cleanly without opening OS windows. Automated 2-OS CI runs 100% headless (no Xvfb, no `DISPLAY`, zero windows opened); run a manual GUI smoke test on target desktops to verify interactive rendering and event loops.
-- **Explicit Port for Loopback HTTP**: `ValidateLaunchUrl` requires an explicit port (`1..65535`) on loopback `http://` URLs (matching `grove.desktop`'s `127.0.0.1:0` server).
+- **Explicit Port for Loopback HTTP**: `ValidateLaunchUrl` requires an explicit port (`1..65535`) on loopback `http://` URLs (matching `grove.webview`'s `127.0.0.1:0` server).
 - **No Dialog/Tray Duplication**: Pair with `lin-community/dialogs@0.1.1` for native file pickers, message dialogs, notifications, and system trays.
 
 ## License

@@ -1,13 +1,15 @@
-//! Public probing API and `NativeWebViewDriver` implementation of `grove.desktop.WebViewDriver`.
+//! Public probing API and `NativeWebViewDriver` implementation of `grove.webview.WebViewDriver`
+//! and `grove.webview.WindowController`.
 
 import core.ffi
-import grove.desktop
 import grove.err
+import grove.webview
 
 struct NativeDriverState {
 	cfg: WebViewConfig
 	backend: String
 	libraryPath: String
+	windowId: String
 	open: Bool
 	closed: Bool
 	windowHandle: ?*ffi.CVoid
@@ -18,9 +20,10 @@ struct NativeDriverState {
 	hookCloseCalls: I64
 	hookLastUrl: String
 	hookLastEscapedScript: String
+	hookLastPreload: String
 }
 
-/// Native OS WebView driver implementing `grove.desktop.WebViewDriver`.
+/// Native OS WebView driver implementing `grove.webview.WebViewDriver` and `WindowController`.
 ///
 /// Uses heap-boxed lifecycle state paired with a sibling `Channel[Bool](1)` lock for
 /// coroutine-safe, idempotent `Open`, `EvalJs`, `Close`, and `IsOpen`.
@@ -75,6 +78,7 @@ pub fun NativeDriver() -> NativeWebViewDriver ! err.GroveError {
 pub fun NativeDriverWith(cfg: WebViewConfig) -> NativeWebViewDriver ! err.GroveError {
 	try ValidateCStringField("explicitLibraryPath", cfg.explicitLibraryPath, MAX_URL_BYTES, false)
 	try ValidateCStringField("userAgent", cfg.userAgent, MAX_USER_AGENT_BYTES, true)
+	try ValidateBackgroundColorHex(cfg.backgroundColorHex)
 	let status = PlatformProbeRuntime(cfg)
 	if !status.available {
 		return .Err(err.GroveError.New(.Unsupported, "webview.native_driver", status.detail))
@@ -84,6 +88,7 @@ pub fun NativeDriverWith(cfg: WebViewConfig) -> NativeWebViewDriver ! err.GroveE
 			cfg: cfg
 			backend: status.backend
 			libraryPath: status.libraryPath
+			windowId: "main"
 			open: false
 			closed: false
 			windowHandle: .None
@@ -94,6 +99,7 @@ pub fun NativeDriverWith(cfg: WebViewConfig) -> NativeWebViewDriver ! err.GroveE
 			hookCloseCalls: 0
 			hookLastUrl: ""
 			hookLastEscapedScript: ""
+			hookLastPreload: ""
 		}
 		lock: DriverLock.New()
 	})
@@ -107,6 +113,7 @@ fun NewHeadlessTestDriver(cfg: WebViewConfig) -> NativeWebViewDriver {
 			cfg: cfg
 			backend: "headless-test"
 			libraryPath: ""
+			windowId: "main"
 			open: false
 			closed: false
 			windowHandle: .None
@@ -117,6 +124,7 @@ fun NewHeadlessTestDriver(cfg: WebViewConfig) -> NativeWebViewDriver {
 			hookCloseCalls: 0
 			hookLastUrl: ""
 			hookLastEscapedScript: ""
+			hookLastPreload: ""
 		}
 		lock: DriverLock.New()
 	}
@@ -154,11 +162,58 @@ def NativeWebViewDriver {
 		self.lock.Unlock()
 		allow
 	}
+
+	/// Returns this window's identifier (default `"main"`).
+	pub fun WindowId(self) -> String {
+		self.lock.Lock()
+		let id = (*self.state).windowId
+		self.lock.Unlock()
+		id
+	}
+
+	/// Assigns a validated identifier to this window (`1..64` ASCII `[A-Za-z0-9._-]`).
+	pub fun SetWindowId(self, id: String) -> Unit ! err.GroveError {
+		try ValidateWindowId(id)
+		self.lock.Lock()
+		(*self.state).windowId = id
+		self.lock.Unlock()
+		.Ok(.())
+	}
+
+	/// Updates the optional OS tray / dock badge count (returns `.Unsupported` when unavailable).
+	pub fun SetTrayBadge(self, count: I64) -> Unit ! err.GroveError {
+		if count < 0 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.badge", "badge count must be >= 0"))
+		}
+		PlatformSetTrayBadge(count)
+	}
+
+	/// Attempts to acquire a single-instance OS lock for `appId` (returns `.Unsupported` when unavailable).
+	pub fun AcquireSingleInstance(self, appId: String) -> Unit ! err.GroveError {
+		_ = self
+		try ValidateWindowId(appId)
+		PlatformAcquireSingleInstance(appId)
+	}
+
+	fun RunWindowCmd(self, cmd: I32, title: String, width: I64, height: I64, flag: Bool) -> Unit ! err.GroveError {
+		self.lock.Lock()
+		let isOpen = (*self.state).open && !(*self.state).closed
+		let hookEnabled = (*self.state).hookEnabled
+		let win = (*self.state).windowHandle
+		self.lock.Unlock()
+		if !isOpen {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.window", "driver window is not open"))
+		}
+		if hookEnabled {
+			return .Err(err.GroveError.New(.Unsupported, "webview.window", "headless test driver has no native window handle"))
+		}
+		PlatformWindowControl(win, cmd, title, width, height, flag)
+	}
 }
 
-def NativeWebViewDriver: desktop.WebViewDriver {
+def NativeWebViewDriver: webview.WebViewDriver {
 	/// Validates `url`, `opts`, and `cfg` before touching any native API, then opens the window.
-	pub fun Open(self, url: String, opts: desktop.WindowOptions) -> Unit ! err.GroveError {
+	pub fun Open(self, url: String, opts: webview.WindowOptions) -> Unit ! err.GroveError {
 		self.lock.Lock()
 		let cfg = (*self.state).cfg
 		let alreadyClosed = (*self.state).closed
@@ -166,7 +221,6 @@ def NativeWebViewDriver: desktop.WebViewDriver {
 		let hookEnabled = (*self.state).hookEnabled
 		self.lock.Unlock()
 
-		// Validate security invariants before any state transition or native call.
 		let initArgs = try BuildWindowInitArgs(url, opts, cfg)
 		if alreadyClosed {
 			return .Err(err.GroveError.New(.InvalidInput, "webview.open", "driver is already closed"))
@@ -188,6 +242,7 @@ def NativeWebViewDriver: desktop.WebViewDriver {
 			(*self.state).open = true
 			(*self.state).hookOpenCalls = (*self.state).hookOpenCalls + 1
 			(*self.state).hookLastUrl = initArgs.url
+			(*self.state).hookLastPreload = initArgs.preloadScript
 			self.lock.Unlock()
 			return .Ok(.())
 		}
@@ -249,6 +304,40 @@ def NativeWebViewDriver: desktop.WebViewDriver {
 		if winToClose != .None || viewToClose != .None {
 			PlatformCloseWindow(winToClose, viewToClose)
 		}
+	}
+}
+
+def NativeWebViewDriver: webview.WindowController {
+	pub fun Show(self) -> Unit ! err.GroveError {
+		self.RunWindowCmd(WIN_CMD_SHOW, "", 0, 0, false)
+	}
+
+	pub fun Hide(self) -> Unit ! err.GroveError {
+		self.RunWindowCmd(WIN_CMD_HIDE, "", 0, 0, false)
+	}
+
+	pub fun SetTitle(self, title: String) -> Unit ! err.GroveError {
+		try ValidateCStringField("title", title, MAX_TITLE_BYTES, false)
+		self.RunWindowCmd(WIN_CMD_TITLE, title, 0, 0, false)
+	}
+
+	pub fun Resize(self, width: I64, height: I64) -> Unit ! err.GroveError {
+		if width <= 0 || height <= 0 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.resize", "width and height must be > 0"))
+		}
+		self.RunWindowCmd(WIN_CMD_RESIZE, "", width, height, false)
+	}
+
+	pub fun Minimize(self) -> Unit ! err.GroveError {
+		self.RunWindowCmd(WIN_CMD_MINIMIZE, "", 0, 0, false)
+	}
+
+	pub fun Maximize(self) -> Unit ! err.GroveError {
+		self.RunWindowCmd(WIN_CMD_MAXIMIZE, "", 0, 0, false)
+	}
+
+	pub fun SetFullscreen(self, enabled: Bool) -> Unit ! err.GroveError {
+		self.RunWindowCmd(WIN_CMD_FULLSCREEN, "", 0, 0, enabled)
 	}
 }
 

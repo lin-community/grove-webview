@@ -1,0 +1,126 @@
+//! macOS `NSWindow` controller actions (`Show`/`Hide`/`SetTitle`/`Resize`/`Minimize`/`Maximize`/
+//! `SetFullscreen`) and optional `WKUserScript` preload helper (`grove-webview@0.3.0`).
+
+@file:When(BuildTarget.OS == .MacOS)
+
+import core.ffi
+import grove.err
+
+/// Window control operation identifiers shared by `NativeWebViewDriver` and OS backends.
+const WIN_CMD_SHOW: I32 = 1
+const WIN_CMD_HIDE: I32 = 2
+const WIN_CMD_TITLE: I32 = 3
+const WIN_CMD_RESIZE: I32 = 4
+const WIN_CMD_MINIMIZE: I32 = 5
+const WIN_CMD_MAXIMIZE: I32 = 6
+const WIN_CMD_FULLSCREEN: I32 = 7
+
+fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I64, height: I64, flag: Bool) -> Unit ! err.GroveError {
+	let win = match window {
+		.Some(w) => w
+		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.macos.window", "window handle is not open"))
+	}
+	let api = match GetMacRegistry().Current() {
+		.Some(a) => a
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.window", "macOS runtime not loaded"))
+	}
+	let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	let msgVoidSize = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64, F64) -> Unit]()
+	if cmd == WIN_CMD_SHOW {
+		let sel = match RegisterObjcSel(api.selRegisterName, "makeKeyAndOrderFront:") {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.show", "missing selector makeKeyAndOrderFront:"))
+		}
+		// SAFETY: `win` is an active retained `NSWindow*` and `sel` is registered via `sel_registerName`.
+		unsafe {
+			msgVoid1.Call(win, sel, .None)
+		}
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_HIDE {
+		let sel = match RegisterObjcSel(api.selRegisterName, "orderOut:") {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.hide", "missing selector orderOut:"))
+		}
+		// SAFETY: `win` is an active retained `NSWindow*` and `sel` is registered via `sel_registerName`.
+		unsafe {
+			msgVoid1.Call(win, sel, .None)
+		}
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_TITLE {
+		try ValidateCStringField("title", title, MAX_TITLE_BYTES, false)
+		let sel = match RegisterObjcSel(api.selRegisterName, "setTitle:") {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.title", "missing selector setTitle:"))
+		}
+		if let .Some(nsTitle) = MakeNSString(api, title) {
+			// SAFETY: `win` is a live `NSWindow*` and `nsTitle` is a valid autoreleased `NSString*`.
+			unsafe {
+				msgVoid1.Call(win, sel, .Some(nsTitle))
+			}
+		}
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_RESIZE {
+		if width <= 0 || height <= 0 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.macos.resize", "dimensions must be > 0"))
+		}
+		let sel = match RegisterObjcSel(api.selRegisterName, "setContentSize:") {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.resize", "missing selector setContentSize:"))
+		}
+		// SAFETY: `win` is a live `NSWindow*` and `NSSize` passes as two `F64` registers on ARM64/x64 ABI.
+		unsafe {
+			msgVoidSize.Call(win, sel, width as F64, height as F64)
+		}
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_MINIMIZE {
+		let sel = match RegisterObjcSel(api.selRegisterName, "miniaturize:") {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.minimize", "missing selector miniaturize:"))
+		}
+		// SAFETY: `win` is a live `NSWindow*`.
+		unsafe {
+			msgVoid1.Call(win, sel, .None)
+		}
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_MAXIMIZE {
+		let sel = match RegisterObjcSel(api.selRegisterName, "zoom:") {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.maximize", "missing selector zoom:"))
+		}
+		// SAFETY: `win` is a live `NSWindow*`.
+		unsafe {
+			msgVoid1.Call(win, sel, .None)
+		}
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_FULLSCREEN {
+		_ = flag
+		let sel = match RegisterObjcSel(api.selRegisterName, "toggleFullScreen:") {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.fullscreen", "missing selector toggleFullScreen:"))
+		}
+		// SAFETY: `win` is a live `NSWindow*`; AppKit toggles fullscreen safely on the window.
+		unsafe {
+			_ = msgVoid0
+			msgVoid1.Call(win, sel, .None)
+		}
+		return .Ok(.())
+	}
+	.Err(err.GroveError.New(.Unsupported, "webview.macos.window", "unsupported window control command"))
+}
+
+fun PlatformSetTrayBadge(count: I64) -> Unit ! err.GroveError {
+	_ = count
+	.Err(err.GroveError.New(.Unsupported, "webview.macos.badge", "tray badge requires app bundle dock tile"))
+}
+
+fun PlatformAcquireSingleInstance(appId: String) -> Unit ! err.GroveError {
+	_ = appId
+	.Err(err.GroveError.New(.Unsupported, "webview.macos.single_instance", "single-instance lock symbol unavailable"))
+}

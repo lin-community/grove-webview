@@ -1,0 +1,68 @@
+//! Linux WebKit2GTK / GTK3 window controller & optional scheme/single-instance extensions (`grove-webview@0.3.0`).
+
+@file:When(BuildTarget.OS != .Windows && BuildTarget.OS != .MacOS && BuildTarget.IS_UNIX)
+
+import core.ffi
+import grove.err
+
+const WIN_CMD_SHOW: I32 = 1
+const WIN_CMD_HIDE: I32 = 2
+const WIN_CMD_TITLE: I32 = 3
+const WIN_CMD_RESIZE: I32 = 4
+const WIN_CMD_MINIMIZE: I32 = 5
+const WIN_CMD_MAXIMIZE: I32 = 6
+const WIN_CMD_FULLSCREEN: I32 = 7
+
+fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I64, height: I64, flag: Bool) -> Unit ! err.GroveError {
+	let win = match window {
+		.Some(w) => w
+		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.linux.window", "window handle is not open"))
+	}
+	let api = match GetLinuxRegistry().Current() {
+		.Some(a) => a
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.window", "Linux WebKit2GTK runtime not loaded"))
+	}
+	if cmd == WIN_CMD_SHOW {
+		let showAllFn = api.gtkWidgetShowAll.AsFunc[(*ffi.CVoid) -> Unit]()
+		// SAFETY: `win` is an active `GtkWindow*` owned by this driver.
+		unsafe {
+			showAllFn.Call(win)
+		}
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_TITLE {
+		try ValidateCStringField("title", title, MAX_TITLE_BYTES, false)
+		let setTitleFn = api.gtkWindowSetTitle.AsFunc[(*ffi.CVoid, *U8) -> Unit]()
+		_ = WithCStringCode(title, (ctitle) => {
+			// SAFETY: `win` is a live `GtkWindow*` and `ctitle` is NUL-terminated for the call duration.
+			unsafe {
+				setTitleFn.Call(win, ctitle)
+			}
+			0
+		})
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_RESIZE {
+		if width <= 0 || height <= 0 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.linux.resize", "dimensions must be > 0"))
+		}
+		let setSizeFn = api.gtkWindowSetDefaultSize.AsFunc[(*ffi.CVoid, I32, I32) -> Unit]()
+		// SAFETY: `win` is a live `GtkWindow*`.
+		unsafe {
+			setSizeFn.Call(win, width as I32, height as I32)
+		}
+		return .Ok(.())
+	}
+	_ = flag
+	.Err(err.GroveError.New(.Unsupported, "webview.linux.window", "optional GTK window control symbol unavailable"))
+}
+
+fun PlatformSetTrayBadge(count: I64) -> Unit ! err.GroveError {
+	_ = count
+	.Err(err.GroveError.New(.Unsupported, "webview.linux.badge", "tray badge symbol unavailable"))
+}
+
+fun PlatformAcquireSingleInstance(appId: String) -> Unit ! err.GroveError {
+	_ = appId
+	.Err(err.GroveError.New(.Unsupported, "webview.linux.single_instance", "single-instance lock symbol unavailable"))
+}

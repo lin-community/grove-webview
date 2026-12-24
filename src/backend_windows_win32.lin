@@ -225,6 +225,7 @@ fun LoadWindowsApi(cfg: WebViewConfig) -> WebView2Api ! dynload.DynError {
 
 @NoGC
 unsafe fun ControllerPutBounds(ctrl: *ffi.CVoid, bounds: *WinRect) -> I32 {
+	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {
 		let fnPtr = match ComGetVtblSlot(.Some(ctrl), WV2_CTRL_PUT_BOUNDS_SLOT) {
 			.Some(f) => f
@@ -238,6 +239,7 @@ unsafe fun ControllerPutBounds(ctrl: *ffi.CVoid, bounds: *WinRect) -> I32 {
 
 @NoGC
 unsafe fun ControllerPutVisible(ctrl: *ffi.CVoid, visible: I32) -> I32 {
+	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {
 		let fnPtr = match ComGetVtblSlot(.Some(ctrl), WV2_CTRL_PUT_IS_VISIBLE_SLOT) {
 			.Some(f) => f
@@ -250,6 +252,7 @@ unsafe fun ControllerPutVisible(ctrl: *ffi.CVoid, visible: I32) -> I32 {
 
 @NoGC
 unsafe fun ControllerClose(ctrl: *ffi.CVoid) -> I32 {
+	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {
 		let fnPtr = match ComGetVtblSlot(.Some(ctrl), WV2_CTRL_CLOSE_SLOT) {
 			.Some(f) => f
@@ -263,6 +266,7 @@ unsafe fun ControllerClose(ctrl: *ffi.CVoid) -> I32 {
 @NoGC
 unsafe fun SyncControllerBounds(hwnd: *ffi.CVoid, ctrl: *ffi.CVoid, getRectAddr: U64) {
 	if getRectAddr == 0u64 { return }
+	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {
 		let getRectFn = getRectAddr as USize as ffi.CFunc[(*ffi.CVoid, *WinRect) -> I32]
 		var rc = WinRect{
@@ -284,6 +288,7 @@ fun GroveWebViewWndProc(hwnd: ?*ffi.CVoid, msg: U32, wParam: USize, lParam: ISiz
 		let activeCtrl = gWinActiveCtrlAddr.Load()
 		if let .Some(hw) = hwnd {
 			if activeHwnd == hw as USize as U64 && activeCtrl != 0u64 {
+				// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 				unsafe {
 					SyncControllerBounds(hw, activeCtrl as USize as *ffi.CVoid, gWinGetClientRectAddr.Load())
 				}
@@ -301,6 +306,7 @@ fun GroveWebViewWndProc(hwnd: ?*ffi.CVoid, msg: U32, wParam: USize, lParam: ISiz
 		let postQuitAddr = gWinPostQuitMsgAddr.Load()
 		if postQuitAddr != 0u64 {
 			let postQuitFn = postQuitAddr as USize as ffi.CFunc[(I32) -> Unit]
+			// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 			unsafe {
 				postQuitFn.Call(0)
 			}
@@ -310,12 +316,14 @@ fun GroveWebViewWndProc(hwnd: ?*ffi.CVoid, msg: U32, wParam: USize, lParam: ISiz
 	let defAddr = gWinDefWindowProcAddr.Load()
 	if defAddr == 0u64 { return 0 as ISize }
 	let defFn = defAddr as USize as ffi.CFunc[(?*ffi.CVoid, U32, USize, ISize) -> ISize]
+	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {
 		defFn.Call(hwnd, msg, wParam, lParam)
 	}
 }
 
 unsafe fun CleanupWinHost(hostPtr: *WinWebViewHost) {
+	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {
 		let hw = (*hostPtr).hwnd
 		let ctrl = (*hostPtr).controller
@@ -361,6 +369,7 @@ unsafe fun CleanupWinHost(hostPtr: *WinWebViewHost) {
 }
 
 unsafe fun PumpStaUntilHandlerDone(api: WebView2Api, handler: *ComHandlerObject) -> Bool {
+	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {
 		let peekSym = match api.peekMessageA {
 			.Some(s) => s

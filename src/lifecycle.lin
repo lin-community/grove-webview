@@ -204,12 +204,14 @@ pub fun AllocUtf16LeCString(s: String) -> ?*U16 {
 		.Err(_) => return .None
 	}
 	let count = units.Len()
+	// SAFETY: `buf` is freshly allocated by `alloc.TryAlloc[U16](count)` with `count == units.Len()`; index `i < count` is strictly in bounds.
 	let buf = match unsafe alloc.TryAlloc[U16](count) {
 		.Some(p) => p
 		.None => return .None
 	}
 	var i: I64 = 0
 	for i < count {
+		// SAFETY: `buf` is freshly allocated by `alloc.TryAlloc[U16](count)` with `count == units.Len()`; index `i < count` is strictly in bounds.
 		unsafe {
 			buf[i] = units[i]
 		}
