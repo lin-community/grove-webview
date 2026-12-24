@@ -108,6 +108,17 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	}
 	let className = "GroveWebViewClass"
 	if !gWinClassRegistered.Load() {
+		var hbrBg: ?*ffi.CVoid = .Some(COLOR_WINDOW_PLUS_1 as *ffi.CVoid)
+		if let .Some(rgba) = ParseHexColorRgba(args.backgroundColorHex) {
+			if let .Some(brushSym) = api.createSolidBrush {
+				let colorRef: U32 = rgba.r as U32 | rgba.g as U32 << 8 | rgba.b as U32 << 16
+				let brushFn = brushSym.AsFunc[(U32) -> ?*ffi.CVoid]()
+				// SAFETY: `CreateSolidBrush` creates a GDI brush owned by the registered window class.
+				if let .Some(br) = unsafe { brushFn.Call(colorRef) } {
+					hbrBg = .Some(br)
+				}
+			}
+		}
 		let regRc = WithCStringCode(className, (cname) => {
 			var wc = WinWndClassExA{
 				cbSize: SizeOf[WinWndClassExA]() as U32
@@ -118,7 +129,7 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 				hInstance: hInstance
 				hIcon: .None
 				hCursor: .None
-				hbrBackground: .Some(COLOR_WINDOW_PLUS_1 as *ffi.CVoid)
+				hbrBackground: hbrBg
 				lpszMenuName: .None
 				lpszClassName: .Some(cname)
 				hIconSm: .None
@@ -153,7 +164,19 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 		gWinClassRegistered.Store(true)
 	}
 
-	let style = if args.resizable { WS_OVERLAPPEDWINDOW } else { WS_FIXED_DIALOG }
+	let style: U32 = if args.frameless {
+		if args.resizable {
+			WS_POPUP | WS_THICKFRAME
+		} else {
+			WS_POPUP
+		}
+	} else {
+		if args.resizable {
+			WS_OVERLAPPEDWINDOW
+		} else {
+			WS_FIXED_DIALOG
+		}
+	}
 	let createWinFn = createWinSym.AsFunc[(U32, *U8, *U8, U32, I32, I32, I32, I32, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]()
 	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let hwndOpt = WithCStringPtr(className, (cname) => { WithCStringPtr(args.title, (ctitle) => { unsafe { createWinFn.Call(0u32, cname, ctitle, style, CW_USEDEFAULT, CW_USEDEFAULT, args.width as I32, args.height as I32, .None, .None, hInstance, .None) } }) })
@@ -165,6 +188,18 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 				CleanupWinHost(hostPtr)
 			}
 			return .Err(err.GroveError.New(.Internal, "webview.windows.open", "CreateWindowExA failed"))
+		}
+	}
+	// Overwrite ANSI title with UTF-16LE via `SetWindowTextW` so non-ASCII titles render properly.
+	if let .Some(setTextSym) = api.setWindowTextW {
+		if let .Some(titleW) = AllocUtf16LeCString(args.title) {
+			let setTextFn = setTextSym.AsFunc[(*ffi.CVoid, *U16) -> I32]()
+			// SAFETY: `hwnd` is a live Win32 HWND and `titleW` is NUL-terminated UTF-16LE freed immediately after.
+			_ = unsafe { setTextFn.Call(hwnd, titleW) }
+			// SAFETY: `titleW` was allocated by `AllocUtf16LeCString`.
+			unsafe {
+				alloc.Free(titleW)
+			}
 		}
 	}
 	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
@@ -335,10 +370,48 @@ fun AcquireAndNavigateWebView2(hwnd: *ffi.CVoid, ctrlPtr: *ffi.CVoid, args: Wind
 			}
 		}
 	}
+	// Configure ICoreWebView2Controller2::put_DefaultBackgroundColor (slot 26) to avoid white flash.
+	// Gracefully degrades on older WebView2 runtimes returning E_NOINTERFACE.
+	if let .Some(rgba) = ParseHexColorRgba(args.backgroundColorHex) {
+		// SAFETY: `ctrlPtr` is a live COM pointer; `QueryInterface` is at slot 0.
+		if let .Some(qiSlot) = unsafe ComGetVtblSlot(.Some(ctrlPtr), COM_SLOT_QUERY_INTERFACE) {
+			var iidCtrl2 = GuidController2()
+			var ctrl2Ptr: ?*ffi.CVoid = .None
+			let qiFn = qiSlot as ffi.CFunc[(*ffi.CVoid, *ComGuid, *?*ffi.CVoid) -> I32]
+			// SAFETY: `iidCtrl2` and `ctrl2Ptr` are live stack variables matching `IUnknown::QueryInterface`.
+			if ComSucceeded(unsafe { qiFn.Call(ctrlPtr, &iidCtrl2, &ctrl2Ptr) }) {
+				if let .Some(ctrl2) = ctrl2Ptr {
+					// SAFETY: `ctrl2` is a valid `ICoreWebView2Controller2*`; slot 26 is `put_DefaultBackgroundColor`.
+					if let .Some(putBgSlot) = unsafe ComGetVtblSlot(.Some(ctrl2), WV2_CTRL2_PUT_DEFAULT_BG_COLOR_SLOT) {
+						let putBgFn = putBgSlot as ffi.CFunc[(*ffi.CVoid, U32) -> I32]
+						// SAFETY: Passes little-endian `COREWEBVIEW2_COLOR` by value as `U32`.
+						_ = unsafe { putBgFn.Call(ctrl2, PackWebView2Color(rgba)) }
+					}
+					// SAFETY: Releases the `QueryInterface` reference on `ICoreWebView2Controller2`.
+					_ = unsafe { ComSafeRelease(.Some(ctrl2)) }
+				}
+			}
+		}
+	}
 	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	unsafe {
 		SyncControllerBounds(hwnd, ctrlPtr, gWinGetClientRectAddr.Load())
 		_ = ControllerPutVisible(ctrlPtr, 1)
+	}
+	// True preload injection: AddScriptToExecuteOnDocumentCreated (slot 27) strictly BEFORE Navigate (slot 5).
+	if args.preloadScript.Len() > 0 {
+		// SAFETY: `webViewPtr` is a live `ICoreWebView2*`; slot 27 is `AddScriptToExecuteOnDocumentCreated`.
+		if let .Some(addScriptSlot) = unsafe ComGetVtblSlot(.Some(webViewPtr), WV2_CORE_ADD_SCRIPT_ON_DOC_CREATED_SLOT) {
+			if let .Some(preloadW) = AllocUtf16LeCString(args.preloadScript) {
+				let addScriptFn = addScriptSlot as ffi.CFunc[(*ffi.CVoid, *U16, ?*ffi.CVoid) -> I32]
+				// SAFETY: `preloadW` is NUL-terminated UTF-16LE live for the synchronous COM call.
+				_ = unsafe { addScriptFn.Call(webViewPtr, preloadW, .None) }
+				// SAFETY: `preloadW` was allocated by `AllocUtf16LeCString`.
+				unsafe {
+					alloc.Free(preloadW)
+				}
+			}
+		}
 	}
 	let navUrlW = match AllocUtf16LeCString(args.url) {
 		.Some(p) => p
@@ -429,4 +502,51 @@ fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
 			.None => {}
 		}
 	}
+}
+
+fun PlatformRunEventLoop(window: ?*ffi.CVoid, webView: ?*ffi.CVoid, isHidden: () -> Bool) -> Unit ! err.GroveError {
+	_ = window
+	_ = webView
+	_ = isHidden
+	let api = match GetWindowsRegistry().Current() {
+		.Some(a) => a
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.event_loop", "Windows runtime not loaded"))
+	}
+	let getSym = match api.getMessageA {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.event_loop", "missing user32.GetMessageA"))
+	}
+	let transSym = match api.translateMessage {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.event_loop", "missing user32.TranslateMessage"))
+	}
+	let dispSym = match api.dispatchMessageA {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.event_loop", "missing user32.DispatchMessageA"))
+	}
+	let getFn = getSym.AsFunc[(*WinMsg, ?*ffi.CVoid, U32, U32) -> I32]()
+	let transFn = transSym.AsFunc[(*WinMsg) -> I32]()
+	let dispFn = dispSym.AsFunc[(*WinMsg) -> ISize]()
+	var msg = WinMsg{
+		hwnd: .None
+		message: 0u32
+		wParam: 0 as USize
+		lParam: 0 as ISize
+		time: 0u32
+		pt: WinPoint{ x: 0; y: 0 }
+		lPrivate: 0u32
+	}
+	for true {
+		// SAFETY: Win32 STA message loop; `msg` is a valid stack `MSG` struct.
+		let ret = unsafe { getFn.Call(&msg, .None, 0u32, 0u32) }
+		if ret <= 0 || msg.message == WM_QUIT { break }
+		// SAFETY: Translates virtual-key messages and dispatches to `GroveWebViewWndProc`.
+		_ = unsafe { transFn.Call(&msg) }
+		// SAFETY: Dispatches `msg` to the owning window procedure.
+		_ = unsafe { dispFn.Call(&msg) }
+	}
+	.Ok(.())
+}
+
+fun PlatformRequestEventLoopQuit() {
 }

@@ -7,17 +7,20 @@ Thin cross-platform native WebView **FFI plugin** for [`grove.webview`](https://
 ## Features
 
 - **Native OS WebView Probing & Loading (`dynload@0.1.2`)**:
-  - **Windows**: `WebView2Loader.dll` (`webview2`) via `dynload.SafeRegistry`, paired with a minimal C-ABI COM completion-handler vtable (`IUnknown` + `ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler` + `ICoreWebView2CreateCoreWebView2ControllerCompletedHandler`), UTF-16LE `LPCWSTR` encoder, Win32 STA message pump (`PeekMessageA` / `GetMessageA` / `TranslateMessage` / `DispatchMessageA`), `ExecuteScript`, and reverse-order cleanup on every failure path.
-  - **macOS**: `libobjc.A.dylib` + `AppKit.framework` / `WebKit.framework` (`wkwebview`, `NSApplication` + `NSWindow` + `WKWebView`), with `setReleasedWhenClosed: false`, `setContentMinSize:`, GCD main-thread dispatch for off-main-thread `evaluateJavaScript:completionHandler:` / close, and deterministic `stopLoading` → `setContentView: nil` → `orderOut:` → `close` → `release`.
-  - **Linux**: `libwebkit2gtk-4.1.so.0` → `libwebkit2gtk-4.0.so.0` + `libgtk-3.so.0` (`webkit2gtk`), using `gtk_init_check`, `destroy` → safe `gtk_main_quit`, `g_idle_add` dispatch for `webkit_web_view_run_javascript` and clean exit while a GTK main loop is active, and bounded event draining on shutdown.
+  - **Windows**: `WebView2Loader.dll` (`webview2`) via `dynload.SafeRegistry`, paired with a minimal C-ABI COM completion-handler vtable (`IUnknown` + `ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler` + `ICoreWebView2CreateCoreWebView2ControllerCompletedHandler`), UTF-16LE `LPCWSTR` encoder, `SetWindowTextW` Unicode title fix, `AddScriptToExecuteOnDocumentCreated` (slot 27) main-frame preload before `Navigate`, `ICoreWebView2Controller2::put_DefaultBackgroundColor` (slot 26, graceful degrade on `E_NOINTERFACE`), `frameless` (`WS_POPUP`), full 7/7 window controls, `CreateMutexW` single-instance lock, Win32 STA event loop (`GetMessageA`/`TranslateMessage`/`DispatchMessageA`), `ExecuteScript`, and reverse-order cleanup on every failure path.
+  - **macOS**: `libobjc.A.dylib` + `AppKit.framework` / `WebKit.framework` (`wkwebview`, `NSApplication` + `NSWindow` + `WKWebView`), with `WKWebViewConfiguration` + `WKUserScript` (`AtDocumentStart`, `forMainFrameOnly: true`) preload before `loadRequest:`, `allowDevTools` (`developerExtrasEnabled`), `frameless` (`NSWindowStyleMaskBorderless`), `backgroundColorHex` (`setBackgroundColor:` + `drawsBackground = NO`), `nextEventMatchingMask:` event loop (with minimize/hide anti-exit guard), Dock `setBadgeLabel:`, POSIX `open` + `flock` single-instance lock (`src/unix_lock.lin`), full 7/7 window controls, GCD main-thread dispatch, and deterministic `stopLoading` → `setContentView: nil` → `orderOut:` → `close` → `release`.
+  - **Linux**: `libwebkit2gtk-4.1.so.0` → `libwebkit2gtk-4.0.so.0` + `libgtk-3.so.0` (`webkit2gtk`), using `gtk_init_check`, `webkit_user_script_new` (`TOP_FRAME`, `AT_DOCUMENT_START`) preload before `webkit_web_view_load_uri`, `gtk_window_set_decorated(0)` for `frameless`, 32-byte `GdkRgba` `webkit_web_view_set_background_color`, full 7/7 window controls (live `gtk_window_resize`, `Hide`, `Minimize`, `Maximize`, `SetFullscreen`), POSIX `open` + `flock` single-instance lock, `gtk_main()` event loop with `destroy` → safe `gtk_main_quit`, `g_idle_add` dispatch, and bounded event draining on shutdown.
   - **Candidate Order**: explicit `WebViewConfig.explicitLibraryPath` → `GROVE_WEBVIEW_LIB` env var → deduplicated OS defaults.
   - **Graceful Degradation**: missing runtimes return `RuntimeStatus{ available: false; backend: "unsupported"; ... }` and `GroveErrorKind.Unsupported` (zero panic).
 - **Security Invariants**:
   - `ValidateLaunchUrl` runs before any native open call: default (`allowHttpsRemote: false`) permits only loopback HTTP with explicit port (`http://127.0.0.1:<port>/...`, `http://localhost:<port>/...`, `http://[::1]:<port>/...`). Rejects `file://`, `javascript:`, `data:`, `vbscript:`, non-loopback `http://`, userinfo (`@`), `%` / `\` authority confusion, CRLF/whitespace/NUL, and URLs exceeding `MAX_URL_BYTES` (`8192`).
   - Rejects embedded NUL bytes in `title`, `url`, `userAgent`, `explicitLibraryPath`, and JS scripts (and rejects control bytes/CRLF in `userAgent`).
   - `EscapeJsEvalPayload` rejects NUL / oversized scripts and escapes `\`, `"`, `'`, `\r`, `\n`, `\t`, `</`, U+2028/U+2029, and remaining ASCII control bytes (zero-allocation fast path when clean).
-- **Concurrency & Lifecycle**:
-  - `NativeWebViewDriver` implements `grove.webview.WebViewDriver` (`Open`, `EvalJs`, `Close`) plus `IsOpen`, `Backend`, `LibraryPath`, `AllowHttpsRemote`.
+- **Concurrency, Event Loop & Lifecycle (`0.4.0`)**:
+  - `NativeWebViewDriver` implements `grove.webview.WebViewDriver` (`Open`, `EvalJs`, `Close`) and all 7/7 `grove.webview.WindowController` operations (`Show`, `Hide`, `SetTitle`, `Resize`, `Minimize`, `Maximize`, `SetFullscreen`), plus `RunEventLoop`, `IsOpen`, `Backend`, `LibraryPath`, `AllowHttpsRemote`, `WindowId`, `SetWindowId`, `AcquireSingleInstance`, and `SetTrayBadge`.
+  - `WebViewConfig.runEventLoop` defaults to `true` (blocking in the native OS GUI event loop inside `Open`, and returning `.Ok(.())` for post-exit fallback `EvalJs` when `exitedNormally == true`). Set `runEventLoop: false` to configure the window before calling `driver.RunEventLoop()`.
+  - `WebViewConfig.singleInstance` + `appId` acquire an OS-level lock (Unix `open` + `flock` in `src/unix_lock.lin`, Windows `CreateMutexW` + `ERROR_ALREADY_EXISTS`) returning `GroveErrorKind.LimitExceeded` on conflict and releasing automatically on `Close()`.
+  - `backgroundColorHex` (`#RRGGBB` / `#RRGGBBAA` via pure-Lin `ParseHexColorRgba`) and `frameless` are wired natively across all three OSes to eliminate dark-mode startup white flash.
   - Heap-boxed state paired with a `Channel[Bool](1)` lock; `Close()` is idempotent and coroutine-safe.
 - **Paired with `dialogs@0.1.1`**:
   - File open/save pickers, folder pickers, message boxes, desktop notifications, and system tray icons are intentionally **not** duplicated here. Register command handlers in `grove.webview` that call `lin-community/dialogs` (`>= 0.1.1`) gated by `Capability.Dialogs`.
@@ -26,8 +29,8 @@ Thin cross-platform native WebView **FFI plugin** for [`grove.webview`](https://
 
 ```toml
 [dependencies]
-"lin-community/grove" = ">=0.3.3"
-grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.2.0" }
+"lin-community/grove" = ">=0.5.1"
+grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.4.0" }
 ```
 
 ```lin
@@ -67,7 +70,7 @@ fun Main() {
 
 ## Public API Summary
 
-- Types: `WebViewConfig`, `RuntimeStatus`, `WindowInitArgs`, `NativeWebViewDriver`
+- Types: `WebViewConfig`, `RuntimeStatus`, `WindowInitArgs`, `NativeWebViewDriver`, `RgbaColor`, `GdkRgba`
 - Constants: `VERSION`, `ENV_WEBVIEW_LIB`, `MAX_URL_BYTES`, `MAX_TITLE_BYTES`, `MAX_USER_AGENT_BYTES`, `DEFAULT_MAX_SCRIPT_BYTES`
 - Functions:
   - `ProbeRuntime() -> RuntimeStatus`
@@ -75,6 +78,10 @@ fun Main() {
   - `NativeDriver() -> NativeWebViewDriver ! err.GroveError`
   - `NativeDriverWith(cfg: WebViewConfig) -> NativeWebViewDriver ! err.GroveError`
   - `ValidateLaunchUrl(url: String, allowHttpsRemote: Bool) -> Unit ! err.GroveError`
+  - `ValidateLaunchUrlWithScheme(url: String, allowHttpsRemote: Bool, allowNativeScheme: Bool) -> Unit ! err.GroveError`
+  - `ParseHexColorRgba(hex: String) -> ?RgbaColor`
+  - `ValidateBackgroundColorHex(hex: String) -> Unit ! err.GroveError`
+  - `ValidateWindowId(id: String) -> Unit ! err.GroveError`
   - `EscapeJsEvalPayload(script: String) -> String ! err.GroveError`
   - `BuildWindowInitArgs(url: String, opts: webview.WindowOptions, cfg: WebViewConfig) -> WindowInitArgs ! err.GroveError`
   - `ResolveWebViewCandidates(cfg: WebViewConfig) -> List[String]`
@@ -84,18 +91,19 @@ fun Main() {
   - `ContainsNulByte(s: String) -> Bool`
   - `ValidateCStringField(fieldName: String, value: String, maxBytes: I64, rejectControls: Bool) -> Unit ! err.GroveError`
   - `MapDynError(op: String, e: dynload.DynError) -> err.GroveError`
-- `NativeWebViewDriver` methods (`impl grove.webview.WebViewDriver`): `Open(self, url, opts)`, `EvalJs(self, script)`, `Close(self)`, `IsOpen(self)`, `Backend(self)`, `LibraryPath(self)`, `AllowHttpsRemote(self)`.
+- `NativeWebViewDriver` methods (`impl grove.webview.WebViewDriver` & `WindowController`): `Open(self, url, opts)`, `RunEventLoop(self)`, `EvalJs(self, script)`, `Close(self)`, `Show(self)`, `Hide(self)`, `SetTitle(self, title)`, `Resize(self, width, height)`, `Minimize(self)`, `Maximize(self)`, `SetFullscreen(self, enabled)`, `AcquireSingleInstance(self, appId)`, `SetTrayBadge(self, count)`, `WindowId(self)`, `SetWindowId(self, id)`, `IsOpen(self)`, `Backend(self)`, `LibraryPath(self)`, `AllowHttpsRemote(self)`.
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on **Lin 0.20.2 (`aarch64-macos`)**:
+Measured with `lin bench . --samples 5 --time 200ms` on **Lin 0.21.0 (`aarch64-macos`)**:
 
 | Benchmark | Median | +/- | Mean | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchValidateLaunchUrl` | 1.0 µs | 2.3% | 1.0 µs | 0 B | 0 |
-| `BenchResolveWebViewCandidates` | 3.2 µs | 9.6% | 3.4 µs | 192 B | 4 |
-| `BenchBuildWindowInitArgs` | 1.5 µs | 1.5% | 1.5 µs | 0 B | 0 |
-| `BenchEscapeJsEvalPayload` | 2.9 µs | 2.2% | 2.9 µs | 120 B | 2 |
+| `BenchValidateLaunchUrl` | 284.7 ns | 5.9% | 288.0 ns | 0 B | 0 |
+| `BenchResolveWebViewCandidates` | 2.2 µs | 6.0% | 2.3 µs | 192 B | 4 |
+| `BenchBuildWindowInitArgs` | 629.3 ns | 7.5% | 641.4 ns | 0 B | 0 |
+| `BenchEscapeJsEvalPayload` | 1.8 µs | 7.2% | 1.9 µs | 120 B | 2 |
+| `BenchValidateLaunchUrlWithScheme` | 213.3 ns | 9.1% | 224.0 ns | 0 B | 0 |
 
 ## Testing (Headless 2-OS CI)
 

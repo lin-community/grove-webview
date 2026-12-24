@@ -1,0 +1,476 @@
+//! macOS AppKit / WebKit native window creation (`WKWebViewConfiguration` + `WKUserScript`
+//! preload + `frameless` + `backgroundColorHex`) and `nextEventMatchingMask:` event loop.
+
+@file:When(BuildTarget.OS == .MacOS)
+
+import core.atomic
+import core.ffi
+import grove.err
+
+// NSWindowStyleMask: Borderless(0), Titled(1)|Closable(2)|Miniaturizable(4), Resizable(8)
+const NS_WINDOW_STYLE_BORDERLESS: U64 = 0u64
+const NS_WINDOW_STYLE_RESIZABLE_BIT: U64 = 8u64
+const NS_WINDOW_STYLE_FIXED: U64 = 7u64
+const NS_WINDOW_STYLE_RESIZABLE: U64 = 15u64
+const NS_BACKING_BUFFERED: U64 = 2u64
+
+// WKUserScriptInjectionTimeAtDocumentStart = 0
+const WK_INJECT_AT_DOC_START: I64 = 0
+
+// NSEventMaskAny = ULONG_MAX
+const NS_EVENT_MASK_ANY: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+let gMacQuitFlag: atomic.Bool = atomic.Bool.New(false)
+let gMacAppFinishedLaunch: atomic.Bool = atomic.Bool.New(false)
+
+fun PlatformRequestEventLoopQuit() {
+	gMacQuitFlag.Store(true)
+}
+
+fun MakeMacBoolNumber(api: ObjcApi, val: Bool) -> ?*ffi.CVoid {
+	let cls = match LookupObjcClass(api.objcGetClass, "NSNumber") {
+		.Some(c) => c
+		.None => return .None
+	}
+	let sel = match RegisterObjcSel(api.selRegisterName, "numberWithBool:") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let msgBool = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, Bool) -> ?*ffi.CVoid]()
+	// SAFETY: `NSNumber` class and selector are resolved via the live ObjC runtime.
+	unsafe {
+		msgBool.Call(cls, sel, val)
+	}
+}
+
+fun BuildMacWebViewConfig(api: ObjcApi, args: WindowInitArgs) -> ?*ffi.CVoid {
+	let cfgCls = match LookupObjcClass(api.objcGetClass, "WKWebViewConfiguration") {
+		.Some(c) => c
+		.None => return .None
+	}
+	let selAlloc = match RegisterObjcSel(api.selRegisterName, "alloc") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let selInit = match RegisterObjcSel(api.selRegisterName, "init") {
+		.Some(s) => s
+		.None => return .None
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	let msgVoid2 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid, *ffi.CVoid) -> Unit]()
+
+	// SAFETY: `WKWebViewConfiguration` alloc/init follows standard Cocoa ownership (caller releases).
+	let cfgAlloc = match unsafe { msg0.Call(cfgCls, selAlloc) } {
+		.Some(p) => p
+		.None => return .None
+	}
+	// SAFETY: `cfgAlloc` is a freshly allocated `WKWebViewConfiguration`.
+	let wkCfg = match unsafe { msg0.Call(cfgAlloc, selInit) } {
+		.Some(c) => c
+		.None => {
+			ReleaseObjcObject(api, .Some(cfgAlloc))
+			return .None
+		}
+	}
+
+	// Wire `allowDevTools` to `preferences.developerExtrasEnabled` via KVC.
+	if let .Some(selPrefs) = RegisterObjcSel(api.selRegisterName, "preferences") {
+		if let .Some(selSetVal) = RegisterObjcSel(api.selRegisterName, "setValue:forKey:") {
+			// SAFETY: `wkCfg` is a live `WKWebViewConfiguration*`.
+			if let .Some(prefs) = unsafe { msg0.Call(wkCfg, selPrefs) } {
+				if let .Some(nsKey) = MakeNSString(api, "developerExtrasEnabled") {
+					if let .Some(nsBool) = MakeMacBoolNumber(api, args.allowDevTools) {
+						// SAFETY: `prefs`, `nsBool`, and `nsKey` are valid ObjC objects matching KVC signature.
+						unsafe {
+							msgVoid2.Call(prefs, selSetVal, .Some(nsBool), nsKey)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// True preload injection: strictly main frame, document start, attached BEFORE `WKWebView` loads.
+	if args.preloadScript.Len() > 0 {
+		if let .Some(selUcc) = RegisterObjcSel(api.selRegisterName, "userContentController") {
+			if let .Some(selAddScript) = RegisterObjcSel(api.selRegisterName, "addUserScript:") {
+				if let .Some(selInitScript) = RegisterObjcSel(api.selRegisterName, "initWithSource:injectionTime:forMainFrameOnly:") {
+					if let .Some(scriptCls) = LookupObjcClass(api.objcGetClass, "WKUserScript") {
+						// SAFETY: `wkCfg` is a live `WKWebViewConfiguration*`.
+						if let .Some(ucc) = unsafe { msg0.Call(wkCfg, selUcc) } {
+							if let .Some(nsSrc) = MakeNSString(api, args.preloadScript) {
+								let msgInitScript = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid, I64, Bool) -> ?*ffi.CVoid]()
+								// SAFETY: `scriptCls` and `selAlloc` are valid ObjC runtime pointers.
+								if let .Some(scriptAlloc) = unsafe { msg0.Call(scriptCls, selAlloc) } {
+									// SAFETY: Initializes `WKUserScript` at document start for main frame only.
+									if let .Some(userScript) = unsafe { msgInitScript.Call(scriptAlloc, selInitScript, nsSrc, WK_INJECT_AT_DOC_START, true) } {
+										// SAFETY: `ucc` retains `userScript`; we release our alloc ref immediately after.
+										unsafe {
+											msgVoid1.Call(ucc, selAddScript, .Some(userScript))
+										}
+										ReleaseObjcObject(api, .Some(userScript))
+									} else {
+										ReleaseObjcObject(api, .Some(scriptAlloc))
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	.Some(wkCfg)
+}
+
+fun ApplyMacWindowAppearance(api: ObjcApi, window: *ffi.CVoid, webView: *ffi.CVoid, bgHex: String) {
+	let rgba = match ParseHexColorRgba(bgHex) {
+		.Some(c) => c
+		.None => return
+	}
+	let colorCls = match LookupObjcClass(api.objcGetClass, "NSColor") {
+		.Some(c) => c
+		.None => return
+	}
+	let selRgba = match RegisterObjcSel(api.selRegisterName, "colorWithSRGBRed:green:blue:alpha:") {
+		.Some(s) => s
+		.None => return
+	}
+	let msgColor = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64, F64, F64, F64) -> ?*ffi.CVoid]()
+	let r = rgba.r as F64 / 255.0
+	let g = rgba.g as F64 / 255.0
+	let b = rgba.b as F64 / 255.0
+	let a = rgba.a as F64 / 255.0
+	// SAFETY: `NSColor` class method takes four `CGFloat` (`F64`) channels in `d0..d3`/`xmm0..xmm3`.
+	let nsColor = match unsafe { msgColor.Call(colorCls, selRgba, r, g, b, a) } {
+		.Some(c) => c
+		.None => return
+	}
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	if let .Some(selSetBg) = RegisterObjcSel(api.selRegisterName, "setBackgroundColor:") {
+		// SAFETY: `window` is a live `NSWindow*` and `nsColor` is an autoreleased `NSColor*`.
+		unsafe {
+			msgVoid1.Call(window, selSetBg, .Some(nsColor))
+		}
+	}
+	if let .Some(selSetVal) = RegisterObjcSel(api.selRegisterName, "setValue:forKey:") {
+		if let .Some(nsNo) = MakeMacBoolNumber(api, false) {
+			if let .Some(nsKey) = MakeNSString(api, "drawsBackground") {
+				let msgVoid2 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid, *ffi.CVoid) -> Unit]()
+				// SAFETY: Disables opaque white WKWebView backing layer via KVC to eliminate dark-mode startup flash.
+				unsafe {
+					msgVoid2.Call(webView, selSetVal, .Some(nsNo), nsKey)
+				}
+			}
+		}
+	}
+}
+
+fun CreateMacWindowAndWebView(api: ObjcApi, args: WindowInitArgs) -> PlatformHandles ! err.GroveError {
+	EnsureNSApplicationReady(api)
+	gMacQuitFlag.Store(false)
+
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msg1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	let msgVoidBool = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, Bool) -> Unit]()
+	let msgVoidSize = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64, F64) -> Unit]()
+	let msgInitWin = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64, F64, F64, F64, U64, U64, Bool) -> ?*ffi.CVoid]()
+	let msgInitWk = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64, F64, F64, F64, *ffi.CVoid) -> ?*ffi.CVoid]()
+
+	let nsWindowCls = match LookupObjcClass(api.objcGetClass, "NSWindow") {
+		.Some(c) => c
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.open", "missing NSWindow class"))
+	}
+	let wkCls = match LookupObjcClass(api.objcGetClass, "WKWebView") {
+		.Some(c) => c
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.open", "missing WKWebView class"))
+	}
+	let nsUrlCls = match LookupObjcClass(api.objcGetClass, "NSURL") {
+		.Some(c) => c
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.open", "missing NSURL class"))
+	}
+	let nsReqCls = match LookupObjcClass(api.objcGetClass, "NSURLRequest") {
+		.Some(c) => c
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.open", "missing NSURLRequest class"))
+	}
+	let selAlloc = match RegisterObjcSel(api.selRegisterName, "alloc") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel alloc"))
+	}
+	let selInit = match RegisterObjcSel(api.selRegisterName, "init") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel init"))
+	}
+	let selInitWin = match RegisterObjcSel(api.selRegisterName, "initWithContentRect:styleMask:backing:defer:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel initWithContentRect"))
+	}
+	let selSetTitle = match RegisterObjcSel(api.selRegisterName, "setTitle:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel setTitle:"))
+	}
+	let selSetContent = match RegisterObjcSel(api.selRegisterName, "setContentView:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel setContentView:"))
+	}
+	let selUrlWithStr = match RegisterObjcSel(api.selRegisterName, "URLWithString:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel URLWithString:"))
+	}
+	let selReqWithUrl = match RegisterObjcSel(api.selRegisterName, "requestWithURL:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel requestWithURL:"))
+	}
+	let selLoadReq = match RegisterObjcSel(api.selRegisterName, "loadRequest:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel loadRequest:"))
+	}
+	let selCenter = match RegisterObjcSel(api.selRegisterName, "center") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel center"))
+	}
+	let selMakeKey = match RegisterObjcSel(api.selRegisterName, "makeKeyAndOrderFront:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "missing sel makeKeyAndOrderFront:"))
+	}
+
+	let styleMask: U64 = if args.frameless {
+		if args.resizable {
+			NS_WINDOW_STYLE_BORDERLESS | NS_WINDOW_STYLE_RESIZABLE_BIT
+		} else {
+			NS_WINDOW_STYLE_BORDERLESS
+		}
+	} else {
+		if args.resizable {
+			NS_WINDOW_STYLE_RESIZABLE
+		} else {
+			NS_WINDOW_STYLE_FIXED
+		}
+	}
+	// SAFETY: Objective-C runtime symbol resolved via dynload; `NSWindow` alloc is checked non-null.
+	let winAlloc = match unsafe { msg0.Call(nsWindowCls, selAlloc) } {
+		.Some(p) => p
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "NSWindow alloc returned nil"))
+	}
+	// SAFETY: `winAlloc` is initialized with `CGRect` (4 `F64`s) matching ARM64/x86_64 macOS ABI.
+	let window = match unsafe { msgInitWin.Call(winAlloc, selInitWin, 0.0, 0.0, args.width as F64, args.height as F64, styleMask, NS_BACKING_BUFFERED, false) } {
+		.Some(w) => w
+		.None => {
+			ReleaseObjcObject(api, .Some(winAlloc))
+			return .Err(err.GroveError.New(.Internal, "webview.macos.open", "NSWindow init returned nil"))
+		}
+	}
+	if let .Some(selRelOnClose) = RegisterObjcSel(api.selRegisterName, "setReleasedWhenClosed:") {
+		// SAFETY: Disables automatic AppKit release-on-close so `PlatformCloseWindow` owns deterministic release.
+		unsafe {
+			msgVoidBool.Call(window, selRelOnClose, false)
+		}
+	}
+	if args.minWidth > 0 || args.minHeight > 0 {
+		if let .Some(selMinSize) = RegisterObjcSel(api.selRegisterName, "setContentMinSize:") {
+			// SAFETY: `NSSize` passes as two `F64` registers on ARM64/x86_64 macOS ABI.
+			unsafe {
+				msgVoidSize.Call(window, selMinSize, args.minWidth as F64, args.minHeight as F64)
+			}
+		}
+	}
+	if let .Some(nsTitle) = MakeNSString(api, args.title) {
+		// SAFETY: `window` is a live `NSWindow*` and `nsTitle` is a valid autoreleased `NSString*`.
+		unsafe {
+			msgVoid1.Call(window, selSetTitle, .Some(nsTitle))
+		}
+	}
+
+	let wkCfgOpt = BuildMacWebViewConfig(api, args)
+	// SAFETY: Objective-C runtime symbol resolved via dynload; `WKWebView` alloc is checked non-null.
+	let wkAlloc = match unsafe { msg0.Call(wkCls, selAlloc) } {
+		.Some(p) => p
+		.None => {
+			ReleaseObjcObject(api, wkCfgOpt)
+			ReleaseObjcObject(api, .Some(window))
+			return .Err(err.GroveError.New(.Internal, "webview.macos.open", "WKWebView alloc returned nil"))
+		}
+	}
+	let webViewOpt: ?*ffi.CVoid = match wkCfgOpt {
+		.Some(wkCfg) => match RegisterObjcSel(api.selRegisterName, "initWithFrame:configuration:") {
+			// SAFETY: `CGRect` (4 `F64`s) + `WKWebViewConfiguration*` matches ARM64/x86_64 macOS ABI.
+			.Some(selInitWk) => unsafe { msgInitWk.Call(wkAlloc, selInitWk, 0.0, 0.0, args.width as F64, args.height as F64, wkCfg) }
+			// SAFETY: Fallback initializer when `initWithFrame:configuration:` is absent.
+			.None => unsafe { msg0.Call(wkAlloc, selInit) }
+		}
+		// SAFETY: Fallback initializer when `WKWebViewConfiguration` could not be constructed.
+		.None => unsafe { msg0.Call(wkAlloc, selInit) }
+	}
+	ReleaseObjcObject(api, wkCfgOpt)
+	let webView = match webViewOpt {
+		.Some(v) => v
+		.None => {
+			ReleaseObjcObject(api, .Some(wkAlloc))
+			ReleaseObjcObject(api, .Some(window))
+			return .Err(err.GroveError.New(.Internal, "webview.macos.open", "WKWebView init returned nil"))
+		}
+	}
+	if args.userAgent.Len() > 0 {
+		if let .Some(selUa) = RegisterObjcSel(api.selRegisterName, "setCustomUserAgent:") {
+			if let .Some(nsUa) = MakeNSString(api, args.userAgent) {
+				// SAFETY: `webView` is a live `WKWebView*` and `nsUa` is an autoreleased `NSString*`.
+				unsafe {
+					msgVoid1.Call(webView, selUa, .Some(nsUa))
+				}
+			}
+		}
+	}
+	// Apply background color BEFORE showing to prevent white startup flash.
+	if args.backgroundColorHex.Len() > 0 {
+		ApplyMacWindowAppearance(api, window, webView, args.backgroundColorHex)
+	}
+	// SAFETY: `window` and `webView` are live AppKit/WebKit objects.
+	unsafe {
+		msgVoid1.Call(window, selSetContent, .Some(webView))
+	}
+	if let .Some(nsUrlStr) = MakeNSString(api, args.url) {
+		// SAFETY: Constructs `NSURL` and `NSURLRequest` and triggers initial navigation after preload registration.
+		if let .Some(nsUrl) = unsafe { msg1.Call(nsUrlCls, selUrlWithStr, nsUrlStr) } {
+			// SAFETY: `nsUrl` is a valid autoreleased `NSURL*`.
+			if let .Some(nsReq) = unsafe { msg1.Call(nsReqCls, selReqWithUrl, nsUrl) } {
+				// SAFETY: `nsReq` is a valid autoreleased `NSURLRequest*`.
+				_ = unsafe { msg1.Call(webView, selLoadReq, nsReq) }
+			}
+		}
+	}
+	// SAFETY: Centers `window` on screen.
+	unsafe {
+		msgVoid0.Call(window, selCenter)
+	}
+	if !args.initialHidden {
+		// SAFETY: Orders `window` front and makes it key.
+		unsafe {
+			msgVoid1.Call(window, selMakeKey, .None)
+		}
+	}
+	.Ok(PlatformHandles{ window: .Some(window); webView: .Some(webView) })
+}
+
+fun PlatformRunEventLoop(window: ?*ffi.CVoid, webView: ?*ffi.CVoid, isHidden: () -> Bool) -> Unit ! err.GroveError {
+	_ = webView
+	let api = match GetMacRegistry().Current() {
+		.Some(a) => a
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.event_loop", "macOS runtime not loaded"))
+	}
+	let nsAppCls = match LookupObjcClass(api.objcGetClass, "NSApplication") {
+		.Some(c) => c
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.event_loop", "missing NSApplication class"))
+	}
+	let nsDateCls = match LookupObjcClass(api.objcGetClass, "NSDate") {
+		.Some(c) => c
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.event_loop", "missing NSDate class"))
+	}
+	let selShared = match RegisterObjcSel(api.selRegisterName, "sharedApplication") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.event_loop", "missing sel sharedApplication"))
+	}
+	let selNextEv = match RegisterObjcSel(api.selRegisterName, "nextEventMatchingMask:untilDate:inMode:dequeue:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.event_loop", "missing sel nextEventMatchingMask:"))
+	}
+	let selSendEv = match RegisterObjcSel(api.selRegisterName, "sendEvent:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.event_loop", "missing sel sendEvent:"))
+	}
+	let selUpdateWin = match RegisterObjcSel(api.selRegisterName, "updateWindows") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.event_loop", "missing sel updateWindows"))
+	}
+	let selDateSince = match RegisterObjcSel(api.selRegisterName, "dateWithTimeIntervalSinceNow:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.event_loop", "missing sel dateWithTimeIntervalSinceNow:"))
+	}
+	let selIsVisible = RegisterObjcSel(api.selRegisterName, "isVisible")
+	let selIsMini = RegisterObjcSel(api.selRegisterName, "isMiniaturized")
+	let poolCls = LookupObjcClass(api.objcGetClass, "NSAutoreleasePool")
+	let selAlloc = RegisterObjcSel(api.selRegisterName, "alloc")
+	let selInit = RegisterObjcSel(api.selRegisterName, "init")
+	let selDrain = RegisterObjcSel(api.selRegisterName, "drain")
+	let mode = match MakeNSString(api, "kCFRunLoopDefaultMode") {
+		.Some(m) => m
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.event_loop", "failed to create run loop mode NSString"))
+	}
+
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgVoid0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *ffi.CVoid) -> Unit]()
+	let msgBool = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> U8]()
+	let msgDate = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, F64) -> ?*ffi.CVoid]()
+	let msgNext = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, U64, ?*ffi.CVoid, *ffi.CVoid, Bool) -> ?*ffi.CVoid]()
+
+	// SAFETY: Obtains the singleton `NSApplication*` on the main thread.
+	let app = match unsafe { msg0.Call(nsAppCls, selShared) } {
+		.Some(a) => a
+		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.event_loop", "sharedApplication returned nil"))
+	}
+	if !gMacAppFinishedLaunch.Load() {
+		if let .Some(selFinish) = RegisterObjcSel(api.selRegisterName, "finishLaunching") {
+			// SAFETY: Marks `NSApplication` launch complete before custom event polling.
+			unsafe {
+				msgVoid0.Call(app, selFinish)
+			}
+		}
+		gMacAppFinishedLaunch.Store(true)
+	}
+
+	for !gMacQuitFlag.Load() {
+		var pool: ?*ffi.CVoid = .None
+		if let .Some(pc) = poolCls {
+			if let .Some(sa) = selAlloc {
+				if let .Some(si) = selInit {
+					// SAFETY: Allocates a per-iteration `NSAutoreleasePool` to bound memory during the event loop.
+					if let .Some(pa) = unsafe { msg0.Call(pc, sa) } {
+						// SAFETY: Initializes the autorelease pool.
+						pool = unsafe { msg0.Call(pa, si) }
+					}
+				}
+			}
+		}
+		// SAFETY: Creates a 50ms deadline date so `mach_msg` sleeps with zero CPU spin.
+		let untilDate = unsafe { msgDate.Call(nsDateCls, selDateSince, 0.05) }
+		// SAFETY: Dequeues the next AppKit event on the main thread.
+		if let .Some(ev) = unsafe { msgNext.Call(app, selNextEv, NS_EVENT_MASK_ANY, untilDate, mode, true) } {
+			// SAFETY: Dispatches `ev` through `NSApplication`.
+			unsafe {
+				msgVoid1.Call(app, selSendEv, ev)
+			}
+			// SAFETY: Updates window chrome/layers after handling `ev`.
+			unsafe {
+				msgVoid0.Call(app, selUpdateWin)
+			}
+		}
+		if let .Some(p) = pool {
+			if let .Some(sd) = selDrain {
+				// SAFETY: Drains the per-iteration autorelease pool.
+				unsafe {
+					msgVoid0.Call(p, sd)
+				}
+			}
+		}
+		if gMacQuitFlag.Load() { break }
+		if let .Some(win) = window {
+			if !isHidden() {
+				var visible = true
+				var miniaturized = false
+				if let .Some(sv) = selIsVisible {
+					// SAFETY: Queries `[window isVisible]` on a live retained `NSWindow*`.
+					visible = unsafe { msgBool.Call(win, sv) != 0u8 }
+				}
+				if let .Some(sm) = selIsMini {
+					// SAFETY: Queries `[window isMiniaturized]` on a live retained `NSWindow*`.
+					miniaturized = unsafe { msgBool.Call(win, sm) != 0u8 }
+				}
+				if !visible && !miniaturized { break }
+			}
+		}
+	}
+	.Ok(.())
+}

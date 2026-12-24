@@ -3,7 +3,9 @@
 @file:When(BuildTarget.OS == .Windows)
 
 import core.ffi
+import dynload
 import grove.err
+import std.alloc
 
 const WIN_CMD_SHOW: I32 = 1
 const WIN_CMD_HIDE: I32 = 2
@@ -42,11 +44,106 @@ fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I
 		_ = unsafe { showFn.Call(hwnd, sw) }
 		return .Ok(.())
 	}
-	_ = title
-	_ = width
-	_ = height
-	_ = flag
-	.Err(err.GroveError.New(.Unsupported, "webview.windows.window", "optional Win32 window control symbol unavailable"))
+	if cmd == WIN_CMD_TITLE {
+		try ValidateCStringField("title", title, MAX_TITLE_BYTES, false)
+		let setTextSym = match api.setWindowTextW {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.title", "missing user32.SetWindowTextW"))
+		}
+		let titleW = match AllocUtf16LeCString(title) {
+			.Some(p) => p
+			.None => return .Err(err.GroveError.New(.InvalidInput, "webview.windows.title", "failed to encode title as UTF-16LE"))
+		}
+		let setTextFn = setTextSym.AsFunc[(*ffi.CVoid, *U16) -> I32]()
+		// SAFETY: `hwnd` is live and `titleW` is NUL-terminated UTF-16LE freed immediately after.
+		_ = unsafe { setTextFn.Call(hwnd, titleW) }
+		// SAFETY: `titleW` was allocated by `AllocUtf16LeCString`.
+		unsafe {
+			alloc.Free(titleW)
+		}
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_RESIZE {
+		if width <= 0 || height <= 0 {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.windows.resize", "dimensions must be > 0"))
+		}
+		let posSym = match api.setWindowPos {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.resize", "missing user32.SetWindowPos"))
+		}
+		let posFn = posSym.AsFunc[(*ffi.CVoid, ?*ffi.CVoid, I32, I32, I32, I32, U32) -> I32]()
+		// SAFETY: `SetWindowPos` triggers `WM_SIZE`, which invokes `SyncControllerBounds`.
+		_ = unsafe { posFn.Call(hwnd, .None, 0, 0, width as I32, height as I32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_FULLSCREEN {
+		let getLongSym = match api.getWindowLongPtrW {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.fullscreen", "missing GetWindowLongPtrW"))
+		}
+		let setLongSym = match api.setWindowLongPtrW {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.fullscreen", "missing SetWindowLongPtrW"))
+		}
+		let posSym = match api.setWindowPos {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.fullscreen", "missing SetWindowPos"))
+		}
+		let rectSym = match api.getWindowRect {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.fullscreen", "missing GetWindowRect"))
+		}
+		let metricSym = match api.getSystemMetrics {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.fullscreen", "missing GetSystemMetrics"))
+		}
+		let getLongFn = getLongSym.AsFunc[(*ffi.CVoid, I32) -> ISize]()
+		let setLongFn = setLongSym.AsFunc[(*ffi.CVoid, I32, ISize) -> ISize]()
+		let posFn = posSym.AsFunc[(*ffi.CVoid, ?*ffi.CVoid, I32, I32, I32, I32, U32) -> I32]()
+		let rectFn = rectSym.AsFunc[(*ffi.CVoid, *WinRect) -> I32]()
+		let metricFn = metricSym.AsFunc[(I32) -> I32]()
+		if flag && !gWinIsFullscreen.Load() {
+			// SAFETY: `hwnd` is a live Win32 HWND.
+			let curStyle = unsafe { getLongFn.Call(hwnd, GWL_STYLE) } as U32
+			gWinSavedStyle.Store(curStyle as I64)
+			var rc = WinRect{
+				left: 0
+				top: 0
+				right: 0
+				bottom: 0
+			}
+			// SAFETY: `rc` is a live stack `RECT`.
+			if unsafe { rectFn.Call(hwnd, &rc) } != 0 {
+				gWinSavedRectL.Store(rc.left as I64)
+				gWinSavedRectT.Store(rc.top as I64)
+				gWinSavedRectR.Store(rc.right as I64)
+				gWinSavedRectB.Store(rc.bottom as I64)
+			}
+			// SAFETY: Clears overlapped window chrome bits for borderless fullscreen.
+			let nextStyle = curStyle & ~WS_OVERLAPPEDWINDOW | WS_POPUP
+			_ = unsafe { setLongFn.Call(hwnd, GWL_STYLE, nextStyle as USize as ISize) }
+			// SAFETY: Queries primary monitor dimensions via `GetSystemMetrics`.
+			let sw = unsafe { metricFn.Call(SM_CXSCREEN) }
+			// SAFETY: Queries primary monitor height via `GetSystemMetrics`.
+			let sh = unsafe { metricFn.Call(SM_CYSCREEN) }
+			// SAFETY: Resizes window to cover primary screen and applies style frame change.
+			_ = unsafe { posFn.Call(hwnd, .None, 0, 0, sw, sh, SWP_NOZORDER | SWP_FRAMECHANGED) }
+			gWinIsFullscreen.Store(true)
+		} else if !flag && gWinIsFullscreen.Load() {
+			let savedStyle = gWinSavedStyle.Load() as U32
+			// SAFETY: Restores saved Win32 window style.
+			_ = unsafe { setLongFn.Call(hwnd, GWL_STYLE, savedStyle as USize as ISize) }
+			let l = gWinSavedRectL.Load() as I32
+			let t = gWinSavedRectT.Load() as I32
+			let w = (gWinSavedRectR.Load() - gWinSavedRectL.Load()) as I32
+			let h = (gWinSavedRectB.Load() - gWinSavedRectT.Load()) as I32
+			// SAFETY: Restores saved window bounds and frame.
+			_ = unsafe { posFn.Call(hwnd, .None, l, t, w, h, SWP_NOZORDER | SWP_FRAMECHANGED) }
+			gWinIsFullscreen.Store(false)
+		}
+		return .Ok(.())
+	}
+	.Err(err.GroveError.New(.Unsupported, "webview.windows.window", "unsupported Win32 window control command"))
 }
 
 fun PlatformSetTrayBadge(count: I64) -> Unit ! err.GroveError {
@@ -54,7 +151,63 @@ fun PlatformSetTrayBadge(count: I64) -> Unit ! err.GroveError {
 	.Err(err.GroveError.New(.Unsupported, "webview.windows.badge", "tray badge symbol unavailable"))
 }
 
-fun PlatformAcquireSingleInstance(appId: String) -> Unit ! err.GroveError {
-	_ = appId
-	.Err(err.GroveError.New(.Unsupported, "webview.windows.single_instance", "single-instance mutex symbol unavailable"))
+fun PlatformAcquireSingleInstance(appId: String) -> SingleInstanceToken ! err.GroveError {
+	let k32 = match dynload.Open("kernel32.dll") {
+		.Ok(h) => h
+		.Err(e) => return .Err(MapDynError("webview.windows.single_instance", e))
+	}
+	let createSym = match dynload.Sym(k32, "CreateMutexW") {
+		.Ok(s) => s
+		.Err(e) => return .Err(MapDynError("webview.windows.single_instance", e))
+	}
+	let errSym = match dynload.Sym(k32, "GetLastError") {
+		.Ok(s) => s
+		.Err(e) => return .Err(MapDynError("webview.windows.single_instance", e))
+	}
+	let closeSym = match dynload.Sym(k32, "CloseHandle") {
+		.Ok(s) => s
+		.Err(e) => return .Err(MapDynError("webview.windows.single_instance", e))
+	}
+	let mutexName = "Local\\grove-webview-" + appId
+	let nameW = match AllocUtf16LeCString(mutexName) {
+		.Some(p) => p
+		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.windows.single_instance", "failed to encode mutex name"))
+	}
+	let createFn = createSym.AsFunc[(?*ffi.CVoid, I32, *U16) -> ?*ffi.CVoid]()
+	let getErrFn = errSym.AsFunc[() -> U32]()
+	let closeFn = closeSym.AsFunc[(*ffi.CVoid) -> I32]()
+	// SAFETY: `nameW` is a valid NUL-terminated UTF-16LE string live for the `CreateMutexW` call.
+	let handleOpt = unsafe { createFn.Call(.None, 0, nameW) }
+	// SAFETY: `nameW` was allocated by `AllocUtf16LeCString`.
+	unsafe {
+		alloc.Free(nameW)
+	}
+	let handle = match handleOpt {
+		.Some(h) => h
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.windows.single_instance", "CreateMutexW returned null"))
+	}
+	// SAFETY: `GetLastError` checks whether the named mutex already existed (`ERROR_ALREADY_EXISTS = 183`).
+	if unsafe { getErrFn.Call() } == ERROR_ALREADY_EXISTS {
+		// SAFETY: Closes duplicate mutex handle returned on conflict.
+		_ = unsafe { closeFn.Call(handle) }
+		return .Err(err.GroveError.New(.LimitExceeded, "webview.single_instance", "another instance is already running for appId: " + appId))
+	}
+	.Ok(SingleInstanceToken{ handle: .Some(handle); fd: -1 })
+}
+
+fun PlatformReleaseSingleInstance(handle: ?*ffi.CVoid, fd: I32) {
+	_ = fd
+	let h = match handle {
+		.Some(p) => p
+		.None => return
+	}
+	let k32 = match dynload.Open("kernel32.dll") {
+		.Ok(lib) => lib
+		.Err(_) => return
+	}
+	if let .Ok(closeSym) = dynload.Sym(k32, "CloseHandle") {
+		let closeFn = closeSym.AsFunc[(*ffi.CVoid) -> I32]()
+		// SAFETY: `h` was returned by `CreateMutexW` and is closed at most once.
+		_ = unsafe { closeFn.Call(h) }
+	}
 }

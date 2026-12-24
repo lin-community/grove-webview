@@ -11,6 +11,7 @@ import std.alloc
 // --- Win32 Constants ---
 
 const WS_OVERLAPPED: U32 = 0x00000000u32
+const WS_POPUP: U32 = 0x80000000u32
 const WS_CAPTION: U32 = 0x00C00000u32
 const WS_SYSMENU: U32 = 0x00080000u32
 const WS_THICKFRAME: U32 = 0x00040000u32
@@ -21,6 +22,14 @@ const WS_FIXED_DIALOG: U32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMI
 
 const CW_USEDEFAULT: I32 = -2147483648
 const SW_SHOW: I32 = 5
+const SWP_NOMOVE: U32 = 0x0002u32
+const SWP_NOZORDER: U32 = 0x0004u32
+const SWP_NOACTIVATE: U32 = 0x0010u32
+const SWP_FRAMECHANGED: U32 = 0x0020u32
+const GWL_STYLE: I32 = -16
+const SM_CXSCREEN: I32 = 0
+const SM_CYSCREEN: I32 = 1
+const ERROR_ALREADY_EXISTS: U32 = 183u32
 const WM_DESTROY: U32 = 0x0002u32
 const WM_SIZE: U32 = 0x0005u32
 const WM_QUIT: U32 = 0x0012u32
@@ -102,8 +111,17 @@ struct WebView2Api {
 	dispatchMessageA: ?dynload.DynSymbol
 	postQuitMessage: ?dynload.DynSymbol
 	getClientRect: ?dynload.DynSymbol
+	setWindowTextW: ?dynload.DynSymbol
+	setWindowPos: ?dynload.DynSymbol
+	getWindowLongPtrW: ?dynload.DynSymbol
+	setWindowLongPtrW: ?dynload.DynSymbol
+	getWindowRect: ?dynload.DynSymbol
+	getSystemMetrics: ?dynload.DynSymbol
+	createSolidBrush: ?dynload.DynSymbol
 	getModuleHandleA: ?dynload.DynSymbol
 	getLastError: ?dynload.DynSymbol
+	createMutexW: ?dynload.DynSymbol
+	closeHandle: ?dynload.DynSymbol
 	coInitializeEx: ?dynload.DynSymbol
 	coUninitialize: ?dynload.DynSymbol
 }
@@ -116,6 +134,12 @@ let gWinPostQuitMsgAddr: atomic.U64 = atomic.U64.New(0)
 let gWinGetClientRectAddr: atomic.U64 = atomic.U64.New(0)
 let gWinActiveHwndAddr: atomic.U64 = atomic.U64.New(0)
 let gWinActiveCtrlAddr: atomic.U64 = atomic.U64.New(0)
+let gWinIsFullscreen: atomic.Bool = atomic.Bool.New(false)
+let gWinSavedStyle: atomic.I64 = atomic.I64.New(0)
+let gWinSavedRectL: atomic.I64 = atomic.I64.New(0)
+let gWinSavedRectT: atomic.I64 = atomic.I64.New(0)
+let gWinSavedRectR: atomic.I64 = atomic.I64.New(0)
+let gWinSavedRectB: atomic.I64 = atomic.I64.New(0)
 
 fun OptSym(handle: dynload.DynHandle, name: String) -> ?dynload.DynSymbol {
 	match dynload.Sym(handle, name) {
@@ -157,6 +181,12 @@ fun ResolveWebView2Api(handle: dynload.DynHandle, path: String) -> WebView2Api !
 	var dispMsg: ?dynload.DynSymbol = .None
 	var postQuit: ?dynload.DynSymbol = .None
 	var getRect: ?dynload.DynSymbol = .None
+	var setTextW: ?dynload.DynSymbol = .None
+	var setWinPos: ?dynload.DynSymbol = .None
+	var getWinLong: ?dynload.DynSymbol = .None
+	var setWinLong: ?dynload.DynSymbol = .None
+	var getWinRect: ?dynload.DynSymbol = .None
+	var getSysMetrics: ?dynload.DynSymbol = .None
 	if let .Ok(u32) = dynload.Open("user32.dll") {
 		regClass = OptSym(u32, "RegisterClassExA")
 		createWin = OptSym(u32, "CreateWindowExA")
@@ -170,13 +200,28 @@ fun ResolveWebView2Api(handle: dynload.DynHandle, path: String) -> WebView2Api !
 		dispMsg = OptSym(u32, "DispatchMessageA")
 		postQuit = OptSym(u32, "PostQuitMessage")
 		getRect = OptSym(u32, "GetClientRect")
+		setTextW = OptSym(u32, "SetWindowTextW")
+		setWinPos = OptSym(u32, "SetWindowPos")
+		getWinLong = OptSym(u32, "GetWindowLongPtrW")
+		setWinLong = OptSym(u32, "SetWindowLongPtrW")
+		getWinRect = OptSym(u32, "GetWindowRect")
+		getSysMetrics = OptSym(u32, "GetSystemMetrics")
+	}
+
+	var createBrush: ?dynload.DynSymbol = .None
+	if let .Ok(g32) = dynload.Open("gdi32.dll") {
+		createBrush = OptSym(g32, "CreateSolidBrush")
 	}
 
 	var getMod: ?dynload.DynSymbol = .None
 	var getErr: ?dynload.DynSymbol = .None
+	var createMutexW: ?dynload.DynSymbol = .None
+	var closeHandle: ?dynload.DynSymbol = .None
 	if let .Ok(k32) = dynload.Open("kernel32.dll") {
 		getMod = OptSym(k32, "GetModuleHandleA")
 		getErr = OptSym(k32, "GetLastError")
+		createMutexW = OptSym(k32, "CreateMutexW")
+		closeHandle = OptSym(k32, "CloseHandle")
 	}
 
 	var coInit: ?dynload.DynSymbol = .None
@@ -203,8 +248,17 @@ fun ResolveWebView2Api(handle: dynload.DynHandle, path: String) -> WebView2Api !
 		dispatchMessageA: dispMsg
 		postQuitMessage: postQuit
 		getClientRect: getRect
+		setWindowTextW: setTextW
+		setWindowPos: setWinPos
+		getWindowLongPtrW: getWinLong
+		setWindowLongPtrW: setWinLong
+		getWindowRect: getWinRect
+		getSystemMetrics: getSysMetrics
+		createSolidBrush: createBrush
 		getModuleHandleA: getMod
 		getLastError: getErr
+		createMutexW: createMutexW
+		closeHandle: closeHandle
 		coInitializeEx: coInit
 		coUninitialize: coUninit
 	})

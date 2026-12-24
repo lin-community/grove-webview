@@ -30,6 +30,18 @@ fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I
 		}
 		return .Ok(.())
 	}
+	if cmd == WIN_CMD_HIDE {
+		let hideSym = match api.gtkWidgetHide {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.hide", "missing gtk_widget_hide"))
+		}
+		let hideFn = hideSym.AsFunc[(*ffi.CVoid) -> Unit]()
+		// SAFETY: `win` is an active `GtkWindow*` owned by this driver.
+		unsafe {
+			hideFn.Call(win)
+		}
+		return .Ok(.())
+	}
 	if cmd == WIN_CMD_TITLE {
 		try ValidateCStringField("title", title, MAX_TITLE_BYTES, false)
 		let setTitleFn = api.gtkWindowSetTitle.AsFunc[(*ffi.CVoid, *U8) -> Unit]()
@@ -46,15 +58,62 @@ fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I
 		if width <= 0 || height <= 0 {
 			return .Err(err.GroveError.New(.InvalidInput, "webview.linux.resize", "dimensions must be > 0"))
 		}
-		let setSizeFn = api.gtkWindowSetDefaultSize.AsFunc[(*ffi.CVoid, I32, I32) -> Unit]()
-		// SAFETY: `win` is a live `GtkWindow*`.
-		unsafe {
-			setSizeFn.Call(win, width as I32, height as I32)
+		match api.gtkWindowResize {
+			.Some(resSym) => {
+				let resFn = resSym.AsFunc[(*ffi.CVoid, I32, I32) -> Unit]()
+				// SAFETY: `win` is a live `GtkWindow*`; `gtk_window_resize` updates realized window size immediately.
+				unsafe {
+					resFn.Call(win, width as I32, height as I32)
+				}
+			}
+			.None => {
+				let setSizeFn = api.gtkWindowSetDefaultSize.AsFunc[(*ffi.CVoid, I32, I32) -> Unit]()
+				// SAFETY: Fallback to `gtk_window_set_default_size` when `gtk_window_resize` is unavailable.
+				unsafe {
+					setSizeFn.Call(win, width as I32, height as I32)
+				}
+			}
 		}
 		return .Ok(.())
 	}
-	_ = flag
-	.Err(err.GroveError.New(.Unsupported, "webview.linux.window", "optional GTK window control symbol unavailable"))
+	if cmd == WIN_CMD_MINIMIZE {
+		let sym = match api.gtkWindowIconify {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.minimize", "missing gtk_window_iconify"))
+		}
+		let fnPtr = sym.AsFunc[(*ffi.CVoid) -> Unit]()
+		// SAFETY: `win` is a live `GtkWindow*`.
+		unsafe {
+			fnPtr.Call(win)
+		}
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_MAXIMIZE {
+		let sym = match api.gtkWindowMaximize {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.maximize", "missing gtk_window_maximize"))
+		}
+		let fnPtr = sym.AsFunc[(*ffi.CVoid) -> Unit]()
+		// SAFETY: `win` is a live `GtkWindow*`.
+		unsafe {
+			fnPtr.Call(win)
+		}
+		return .Ok(.())
+	}
+	if cmd == WIN_CMD_FULLSCREEN {
+		let symOpt = if flag { api.gtkWindowFullscreen } else { api.gtkWindowUnfullscreen }
+		let sym = match symOpt {
+			.Some(s) => s
+			.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.fullscreen", "missing GTK fullscreen symbol"))
+		}
+		let fnPtr = sym.AsFunc[(*ffi.CVoid) -> Unit]()
+		// SAFETY: `win` is a live `GtkWindow*`.
+		unsafe {
+			fnPtr.Call(win)
+		}
+		return .Ok(.())
+	}
+	.Err(err.GroveError.New(.Unsupported, "webview.linux.window", "unsupported GTK window control command"))
 }
 
 fun PlatformSetTrayBadge(count: I64) -> Unit ! err.GroveError {
@@ -62,7 +121,11 @@ fun PlatformSetTrayBadge(count: I64) -> Unit ! err.GroveError {
 	.Err(err.GroveError.New(.Unsupported, "webview.linux.badge", "tray badge symbol unavailable"))
 }
 
-fun PlatformAcquireSingleInstance(appId: String) -> Unit ! err.GroveError {
-	_ = appId
-	.Err(err.GroveError.New(.Unsupported, "webview.linux.single_instance", "single-instance lock symbol unavailable"))
+fun PlatformAcquireSingleInstance(appId: String) -> SingleInstanceToken ! err.GroveError {
+	AcquireUnixSingleInstanceLock(appId)
+}
+
+fun PlatformReleaseSingleInstance(handle: ?*ffi.CVoid, fd: I32) {
+	_ = handle
+	ReleaseUnixSingleInstanceLock(fd)
 }

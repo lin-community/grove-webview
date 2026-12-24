@@ -116,11 +116,54 @@ fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I
 }
 
 fun PlatformSetTrayBadge(count: I64) -> Unit ! err.GroveError {
-	_ = count
-	.Err(err.GroveError.New(.Unsupported, "webview.macos.badge", "tray badge requires app bundle dock tile"))
+	let api = match GetMacRegistry().Current() {
+		.Some(a) => a
+		.None => match LoadMacApi(WebViewConfig{}) {
+			.Ok(loaded) => loaded
+			.Err(e) => return .Err(MapDynError("webview.macos.badge", e))
+		}
+	}
+	let nsAppCls = match LookupObjcClass(api.objcGetClass, "NSApplication") {
+		.Some(c) => c
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.badge", "missing NSApplication class"))
+	}
+	let selShared = match RegisterObjcSel(api.selRegisterName, "sharedApplication") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.badge", "missing sel sharedApplication"))
+	}
+	let selDockTile = match RegisterObjcSel(api.selRegisterName, "dockTile") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.badge", "missing sel dockTile"))
+	}
+	let selSetBadge = match RegisterObjcSel(api.selRegisterName, "setBadgeLabel:") {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.badge", "missing sel setBadgeLabel:"))
+	}
+	let msg0 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> ?*ffi.CVoid]()
+	let msgVoid1 = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> Unit]()
+	// SAFETY: Obtains the singleton `NSApplication*` from the live ObjC runtime.
+	let app = match unsafe { msg0.Call(nsAppCls, selShared) } {
+		.Some(a) => a
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.badge", "NSApplication sharedApplication returned nil"))
+	}
+	// SAFETY: Queries `[NSApp dockTile]`; returns nil only in non-GUI contexts without Dock support.
+	let dockTile = match unsafe { msg0.Call(app, selDockTile) } {
+		.Some(d) => d
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.badge", "NSApp dockTile is unavailable"))
+	}
+	let label: ?*ffi.CVoid = if count > 0 { MakeNSString(api, count.ToString()) } else { .None }
+	// SAFETY: Sets or clears the Dock tile badge label (`nil` clears the badge).
+	unsafe {
+		msgVoid1.Call(dockTile, selSetBadge, label)
+	}
+	.Ok(.())
 }
 
-fun PlatformAcquireSingleInstance(appId: String) -> Unit ! err.GroveError {
-	_ = appId
-	.Err(err.GroveError.New(.Unsupported, "webview.macos.single_instance", "single-instance lock symbol unavailable"))
+fun PlatformAcquireSingleInstance(appId: String) -> SingleInstanceToken ! err.GroveError {
+	AcquireUnixSingleInstanceLock(appId)
+}
+
+fun PlatformReleaseSingleInstance(handle: ?*ffi.CVoid, fd: I32) {
+	_ = handle
+	ReleaseUnixSingleInstanceLock(fd)
 }

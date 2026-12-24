@@ -55,7 +55,22 @@ fun PlatformSetTrayBadge(count: I64) -> Unit ! err.GroveError {
 	.Err(err.GroveError.New(.Unsupported, "webview.badge", "tray badge is unsupported on this target"))
 }
 
-fun PlatformAcquireSingleInstance(appId: String) -> Unit ! err.GroveError {
+fun PlatformRunEventLoop(window: ?*ffi.CVoid, webView: ?*ffi.CVoid, isHidden: () -> Bool) -> Unit ! err.GroveError {
+	_ = window
+	_ = webView
+	_ = isHidden
+	.Err(err.GroveError.New(.Unsupported, "webview.event_loop", "native event loop is unsupported on this target"))
+}
+
+fun PlatformRequestEventLoopQuit() {
+}
+
+fun PlatformAcquireSingleInstance(appId: String) -> SingleInstanceToken ! err.GroveError {
 	_ = appId
 	.Err(err.GroveError.New(.Unsupported, "webview.single_instance", "single-instance lock is unsupported on this target"))
+}
+
+fun PlatformReleaseSingleInstance(handle: ?*ffi.CVoid, fd: I32) {
+	_ = handle
+	_ = fd
 }

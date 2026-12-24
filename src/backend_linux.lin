@@ -22,6 +22,13 @@ struct WebKitGtkApi {
 	gtkWidgetShowAll: dynload.DynSymbol
 	gtkWidgetDestroy: dynload.DynSymbol
 	gtkWidgetSetSizeRequest: ?dynload.DynSymbol
+	gtkWidgetHide: ?dynload.DynSymbol
+	gtkWindowIconify: ?dynload.DynSymbol
+	gtkWindowMaximize: ?dynload.DynSymbol
+	gtkWindowFullscreen: ?dynload.DynSymbol
+	gtkWindowUnfullscreen: ?dynload.DynSymbol
+	gtkWindowResize: ?dynload.DynSymbol
+	gtkWindowSetDecorated: ?dynload.DynSymbol
 	gtkMain: ?dynload.DynSymbol
 	gtkMainQuit: ?dynload.DynSymbol
 	gtkMainLevel: ?dynload.DynSymbol
@@ -35,6 +42,11 @@ struct WebKitGtkApi {
 	webkitWebViewGetSettings: ?dynload.DynSymbol
 	webkitSettingsSetDevExtras: ?dynload.DynSymbol
 	webkitSettingsSetUserAgent: ?dynload.DynSymbol
+	webkitWebViewGetUcm: ?dynload.DynSymbol
+	webkitUserScriptNew: ?dynload.DynSymbol
+	webkitUcmAddScript: ?dynload.DynSymbol
+	webkitUserScriptUnref: ?dynload.DynSymbol
+	webkitWebViewSetBgColor: ?dynload.DynSymbol
 }
 
 @ReprC
@@ -166,6 +178,13 @@ fun ResolveLinuxApi(handle: dynload.DynHandle, path: String) -> WebKitGtkApi ! d
 	let gtkWidgetShowAll = try dynload.Sym(gtkHandle, "gtk_widget_show_all")
 	let gtkWidgetDestroy = try dynload.Sym(gtkHandle, "gtk_widget_destroy")
 	let gtkWidgetSetSizeReq = OptSymLinux(gtkHandle, "gtk_widget_set_size_request")
+	let gtkWidgetHide = OptSymLinux(gtkHandle, "gtk_widget_hide")
+	let gtkWindowIconify = OptSymLinux(gtkHandle, "gtk_window_iconify")
+	let gtkWindowMaximize = OptSymLinux(gtkHandle, "gtk_window_maximize")
+	let gtkWindowFullscreen = OptSymLinux(gtkHandle, "gtk_window_fullscreen")
+	let gtkWindowUnfullscreen = OptSymLinux(gtkHandle, "gtk_window_unfullscreen")
+	let gtkWindowResize = OptSymLinux(gtkHandle, "gtk_window_resize")
+	let gtkWindowSetDecorated = OptSymLinux(gtkHandle, "gtk_window_set_decorated")
 	let gtkMain = OptSymLinux(gtkHandle, "gtk_main")
 	let gtkMainQuit = OptSymLinux(gtkHandle, "gtk_main_quit")
 	let gtkMainLevel = OptSymLinux(gtkHandle, "gtk_main_level")
@@ -191,6 +210,11 @@ fun ResolveLinuxApi(handle: dynload.DynHandle, path: String) -> WebKitGtkApi ! d
 	let getSettings = OptSymLinux(handle, "webkit_web_view_get_settings")
 	let setDevExtras = OptSymLinux(handle, "webkit_settings_set_enable_developer_extras")
 	let setUserAgent = OptSymLinux(handle, "webkit_settings_set_user_agent")
+	let getUcm = OptSymLinux(handle, "webkit_web_view_get_user_content_manager")
+	let userScriptNew = OptSymLinux(handle, "webkit_user_script_new")
+	let ucmAddScript = OptSymLinux(handle, "webkit_user_content_manager_add_script")
+	let userScriptUnref = OptSymLinux(handle, "webkit_user_script_unref")
+	let setBgColor = OptSymLinux(handle, "webkit_web_view_set_background_color")
 
 	.Ok(WebKitGtkApi{
 		path: path
@@ -203,6 +227,13 @@ fun ResolveLinuxApi(handle: dynload.DynHandle, path: String) -> WebKitGtkApi ! d
 		gtkWidgetShowAll: gtkWidgetShowAll
 		gtkWidgetDestroy: gtkWidgetDestroy
 		gtkWidgetSetSizeRequest: gtkWidgetSetSizeReq
+		gtkWidgetHide: gtkWidgetHide
+		gtkWindowIconify: gtkWindowIconify
+		gtkWindowMaximize: gtkWindowMaximize
+		gtkWindowFullscreen: gtkWindowFullscreen
+		gtkWindowUnfullscreen: gtkWindowUnfullscreen
+		gtkWindowResize: gtkWindowResize
+		gtkWindowSetDecorated: gtkWindowSetDecorated
 		gtkMain: gtkMain
 		gtkMainQuit: gtkMainQuit
 		gtkMainLevel: gtkMainLevel
@@ -216,6 +247,11 @@ fun ResolveLinuxApi(handle: dynload.DynHandle, path: String) -> WebKitGtkApi ! d
 		webkitWebViewGetSettings: getSettings
 		webkitSettingsSetDevExtras: setDevExtras
 		webkitSettingsSetUserAgent: setUserAgent
+		webkitWebViewGetUcm: getUcm
+		webkitUserScriptNew: userScriptNew
+		webkitUcmAddScript: ucmAddScript
+		webkitUserScriptUnref: userScriptUnref
+		webkitWebViewSetBgColor: setBgColor
 	})
 }
 
@@ -301,6 +337,15 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	unsafe {
 		setResizableFn.Call(window, resizableFlag)
 	}
+	if args.frameless {
+		if let .Some(decSym) = api.gtkWindowSetDecorated {
+			let decFn = decSym.AsFunc[(*ffi.CVoid, I32) -> Unit]()
+			// SAFETY: `window` is a live `GtkWindow*`; `0` disables native window decorations.
+			unsafe {
+				decFn.Call(window, 0)
+			}
+		}
+	}
 	if let .Some(sigSym) = api.gSignalConnectData {
 		let sigFn = sigSym.AsFunc[(*ffi.CVoid, *U8, ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> Unit], ?*ffi.CVoid, ?*ffi.CVoid, U32) -> U64]()
 		_ = WithCStringCode("destroy", (csig) => {
@@ -353,6 +398,53 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
 	unsafe {
 		addFn.Call(window, webView)
+	}
+	if let .Some(rgba) = ParseHexColorRgba(args.backgroundColorHex) {
+		if let .Some(bgSym) = api.webkitWebViewSetBgColor {
+			var gdkColor = GdkRgba{
+				red: rgba.r as F64 / 255.0
+				green: rgba.g as F64 / 255.0
+				blue: rgba.b as F64 / 255.0
+				alpha: rgba.a as F64 / 255.0
+			}
+			let bgFn = bgSym.AsFunc[(*ffi.CVoid, *GdkRgba) -> Unit]()
+			// SAFETY: `webView` is a live `WebKitWebView*` and `gdkColor` is a 32-byte `@ReprC` `GdkRGBA` on the stack.
+			unsafe {
+				bgFn.Call(webView, &gdkColor)
+			}
+		}
+	}
+	// True preload injection: top frame only (1), at document start (0), strictly BEFORE `load_uri`.
+	if args.preloadScript.Len() > 0 {
+		if let .Some(getUcmSym) = api.webkitWebViewGetUcm {
+			if let .Some(newScriptSym) = api.webkitUserScriptNew {
+				if let .Some(addScriptSym) = api.webkitUcmAddScript {
+					let getUcmFn = getUcmSym.AsFunc[(*ffi.CVoid) -> ?*ffi.CVoid]()
+					// SAFETY: `webView` is a live `WebKitWebView*`.
+					if let .Some(ucm) = unsafe { getUcmFn.Call(webView) } {
+						let newFn = newScriptSym.AsFunc[(*U8, I32, I32, ?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]()
+						let addScFn = addScriptSym.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+						_ = WithCStringCode(args.preloadScript, (csrc) => {
+							// SAFETY: Creates a `WebKitUserScript` for `WEBKIT_USER_CONTENT_INJECT_TOP_FRAME (1)` at `DOCUMENT_START (0)`.
+							if let .Some(sc) = unsafe { newFn.Call(csrc, 1, 0, .None, .None) } {
+								// SAFETY: `ucm` retains `sc`; unref drops our local reference.
+								unsafe {
+									addScFn.Call(ucm, sc)
+								}
+								if let .Some(unrefSym) = api.webkitUserScriptUnref {
+									let unrefFn = unrefSym.AsFunc[(*ffi.CVoid) -> Unit]()
+									// SAFETY: `sc` was returned by `webkit_user_script_new`.
+									unsafe {
+										unrefFn.Call(sc)
+									}
+								}
+							}
+							0
+						})
+					}
+				}
+			}
+		}
 	}
 	let loadUriFn = api.webkitWebViewLoadUri.AsFunc[(*ffi.CVoid, *U8) -> Unit]()
 	_ = WithCStringCode(args.url, (curi) => {
@@ -460,9 +552,33 @@ fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
 			var i: I64 = 0
 			// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
 			for i < MAX_GTK_CLOSE_PUMP_ITERS && unsafe { pendingFn.Call() != 0 } {
+				// SAFETY: Drains pending GTK shutdown events cleanly.
 				_ = unsafe { iterFn.Call(0) }
 				i += 1
 			}
 		}
 	}
+}
+
+fun PlatformRunEventLoop(window: ?*ffi.CVoid, webView: ?*ffi.CVoid, isHidden: () -> Bool) -> Unit ! err.GroveError {
+	_ = window
+	_ = webView
+	_ = isHidden
+	let api = match GetLinuxRegistry().Current() {
+		.Some(a) => a
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.event_loop", "Linux WebKit2GTK runtime not loaded"))
+	}
+	let mainSym = match api.gtkMain {
+		.Some(s) => s
+		.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.event_loop", "missing gtk_main symbol"))
+	}
+	let mainFn = mainSym.AsFunc[() -> Unit]()
+	// SAFETY: Runs GTK3 main loop until `LinuxOnWindowDestroy` calls `gtk_main_quit()`.
+	unsafe {
+		mainFn.Call()
+	}
+	.Ok(.())
+}
+
+fun PlatformRequestEventLoopQuit() {
 }

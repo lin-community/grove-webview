@@ -8,7 +8,7 @@ import std.alloc
 import std.ffi as sffi
 
 /// Package version.
-pub const VERSION: String = "0.3.0"
+pub const VERSION: String = "0.4.0"
 
 /// Environment variable overriding the native WebView shared library path.
 pub const ENV_WEBVIEW_LIB: String = "GROVE_WEBVIEW_LIB"
@@ -42,6 +42,7 @@ pub struct WebViewConfig {
 	pub appId: String = ""
 	pub backgroundColorHex: String = ""
 	pub initialHidden: Bool = false
+	pub runEventLoop: Bool = true
 }
 
 /// Result of probing the host OS for a usable native WebView runtime.

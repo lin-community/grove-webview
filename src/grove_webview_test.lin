@@ -504,3 +504,275 @@ fun TestNativeSchemeAllowlistAndWindowControls(t: ^testing.Test) {
 	drv.Close()
 	t.Equal((*drv.state).hookCloseCalls, 1)
 }
+
+// --- Spec 58 §6 Headless Acceptance Matrix (#1, #4, #5, #6, #7, #8, #9, #10) ---
+
+@Test
+fun TestParseHexColorRgbaMatrix(t: ^testing.Test) {
+	// Invalid inputs all return .None.
+	let badColors: List[String] = ["", "#fff", "#112233gg", "112233", "#12345", "#1234567", "#123456789", "#gggggg"]
+	for bad in badColors {
+		match ParseHexColorRgba(bad) {
+			.Some(_) => t.Fail("expected .None for invalid color: " + bad)
+			.None => {}
+		}
+	}
+	// #RRGGBB defaults alpha to 0xFF.
+	match ParseHexColorRgba("#112233") {
+		.Some(c) => {
+			t.Equal(c.r as I64, 0x11)
+			t.Equal(c.g as I64, 0x22)
+			t.Equal(c.b as I64, 0x33)
+			t.Equal(c.a as I64, 0xFF)
+		}
+		.None => t.Fail("expected valid RgbaColor for #112233")
+	}
+	// #RRGGBBAA case-insensitive.
+	match ParseHexColorRgba("#aAbBcCdD") {
+		.Some(c) => {
+			t.Equal(c.r as I64, 0xAA)
+			t.Equal(c.g as I64, 0xBB)
+			t.Equal(c.b as I64, 0xCC)
+			t.Equal(c.a as I64, 0xDD)
+		}
+		.None => t.Fail("expected valid RgbaColor for #aAbBcCdD")
+	}
+	match ParseHexColorRgba("#11223344") {
+		.Some(c) => {
+			t.Equal(c.r as I64, 0x11)
+			t.Equal(c.g as I64, 0x22)
+			t.Equal(c.b as I64, 0x33)
+			t.Equal(c.a as I64, 0x44)
+		}
+		.None => t.Fail("expected valid RgbaColor for #11223344")
+	}
+}
+
+@Test
+fun TestPreloadOrderAndEventLoopDefaults(t: ^testing.Test) {
+	// Spec 58 §6 #5: runEventLoop defaults to true; legacy literals omitting it compile unchanged.
+	let cfgDefault = WebViewConfig{}
+	t.Assert(cfgDefault.runEventLoop)
+	let cfgLegacy = WebViewConfig{ allowHttpsRemote: false; allowDevTools: true }
+	t.Assert(cfgLegacy.runEventLoop)
+
+	// Spec 58 §6 #4: non-empty preloadScript is strictly recorded before navigate.
+	let drvWithPre = NewHeadlessTestDriver(cfgDefault)
+	match drvWithPre.Open("http://127.0.0.1:41001/", webview.WindowOptions{ title: "Pre"; preloadScript: "window.__lin=1;" }) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Open with preload failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal((*drvWithPre.state).hookTrace.Len(), 2)
+	t.Equal((*drvWithPre.state).hookTrace[0], "preload")
+	t.Equal((*drvWithPre.state).hookTrace[1], "navigate")
+	drvWithPre.Close()
+
+	// Empty preloadScript skips preload step.
+	let drvNoPre = NewHeadlessTestDriver(cfgDefault)
+	match drvNoPre.Open("http://127.0.0.1:41002/", webview.WindowOptions{ title: "NoPre"; preloadScript: "" }) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Open without preload failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal((*drvNoPre.state).hookTrace.Len(), 1)
+	t.Equal((*drvNoPre.state).hookTrace[0], "navigate")
+	drvNoPre.Close()
+}
+
+@Test
+fun TestExitedNormallyVsManualCloseEvalJs(t: ^testing.Test) {
+	// Unopened driver: EvalJs strictly returns .InvalidInput.
+	let unopened = NewHeadlessTestDriver(WebViewConfig{})
+	match unopened.EvalJs("1+1") {
+		.Ok(_) => t.Fail("unopened EvalJs must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+
+	// Normal event loop exit: exitedNormally == true -> EvalJs returns .Ok(.()).
+	let normal = NewHeadlessTestDriver(WebViewConfig{})
+	match normal.Open("http://127.0.0.1:41003/", webview.WindowOptions{ title: "Normal" }) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	match normal.RunEventLoop() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("RunEventLoop failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert((*normal.state).exitedNormally)
+	match normal.EvalJs("window.__linReady = true;") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("EvalJs after exitedNormally must return Ok, got: " + e.ToString())
+	}
+	// After Close(), EvalJs strictly returns .InvalidInput.
+	normal.Close()
+	match normal.EvalJs("1+1") {
+		.Ok(_) => t.Fail("EvalJs after Close() must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+
+	// Manual Close() without RunEventLoop: EvalJs strictly returns .InvalidInput.
+	let manual = NewHeadlessTestDriver(WebViewConfig{})
+	match manual.Open("http://127.0.0.1:41004/", webview.WindowOptions{ title: "Manual" }) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	manual.Close()
+	t.Assert(!(*manual.state).exitedNormally)
+	match manual.EvalJs("1+1") {
+		.Ok(_) => t.Fail("EvalJs after manual Close must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+}
+
+@Test
+fun TestSingleInstanceLockContentionAndValidation(t: ^testing.Test) {
+	// Spec 58 §6 #8: malicious / invalid appIds rejected BEFORE touching OS lock API.
+	let dVal = NewHeadlessTestDriver(WebViewConfig{})
+	let badIds: List[String] = ["../evil", "", "a".Repeat(65), "bad id", "foo/bar"]
+	for badId in badIds {
+		match dVal.AcquireSingleInstance(badId) {
+			.Ok(_) => t.Fail("expected InvalidInput for appId: " + badId)
+			.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+		}
+	}
+
+	// Spec 58 §6 #7: real OS double-lock contention & release-reacquire.
+	let lockId = "grove-wv-040-test-lock"
+	let d1 = NewHeadlessTestDriver(WebViewConfig{})
+	let d2 = NewHeadlessTestDriver(WebViewConfig{})
+	let d3 = NewHeadlessTestDriver(WebViewConfig{})
+	match d1.AcquireSingleInstance(lockId) {
+		.Ok(_) => {}
+		.Err(e) => {
+			if e.KindName() == "Unsupported" { return }
+			t.Fail("1st AcquireSingleInstance failed: " + e.ToString())
+			return
+		}
+	}
+	match d2.AcquireSingleInstance(lockId) {
+		.Ok(_) => {
+			d2.Close()
+			d1.Close()
+			t.Fail("2nd AcquireSingleInstance must fail with LimitExceeded")
+			return
+		}
+		.Err(e) => t.Equal(e.KindName(), "LimitExceeded")
+	}
+	d1.Close()
+	match d3.AcquireSingleInstance(lockId) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("3rd AcquireSingleInstance after release failed: " + e.ToString())
+	}
+	d3.Close()
+}
+
+@Test
+fun TestWindowControlUnopenedAndParamGuards(t: ^testing.Test) {
+	let drv = NewHeadlessTestDriver(WebViewConfig{})
+	let wc: dyn webview.WindowController = drv
+	// All 7 controls return InvalidInput when unopened.
+	match wc.Show() {
+		.Ok(_) => t.Fail("unopened Show must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	match wc.Hide() {
+		.Ok(_) => t.Fail("unopened Hide must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	match wc.SetTitle("Hi") {
+		.Ok(_) => t.Fail("unopened SetTitle must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	match wc.Resize(800, 600) {
+		.Ok(_) => t.Fail("unopened Resize must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	match wc.Minimize() {
+		.Ok(_) => t.Fail("unopened Minimize must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	match wc.Maximize() {
+		.Ok(_) => t.Fail("unopened Maximize must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	match wc.SetFullscreen(true) {
+		.Ok(_) => t.Fail("unopened SetFullscreen must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	// Parameter validation errors even before open state check.
+	match wc.Resize(0, 100) {
+		.Ok(_) => t.Fail("Resize(0, 100) must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	match wc.SetTitle(StringWithNul("Bad", "Title")) {
+		.Ok(_) => t.Fail("SetTitle with NUL must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+}
+
+@Test
+@When(BuildTarget.HAS_THREADS)
+fun TestConcurrentDriverLifecycleAndSingleInstanceRace(t: ^testing.Test) {
+	let lockId = "grove-wv-040-race-lock"
+	let drv = NewHeadlessTestDriver(WebViewConfig{})
+	match drv.Open("http://127.0.0.1:41010/", webview.WindowOptions{ title: "Race040"; preloadScript: "window.__r=1;" }) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let tk = spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 80 {
+				_ = drv.EvalJs("window.__n = " + wid.ToString() + ";")
+				if i % 10 == 0 {
+					let contender = NewHeadlessTestDriver(WebViewConfig{})
+					match contender.AcquireSingleInstance(lockId + "-" + wid.ToString()) {
+						.Ok(_) => contender.Close()
+						.Err(e) => {
+							if e.KindName() != "Unsupported" && e.KindName() != "LimitExceeded" {
+								ok = false
+							}
+						}
+					}
+				}
+				if i == 40 {
+					drv.Close()
+				}
+				_ = drv.IsOpen()
+				i += 1
+			}
+			ok
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	w = 0
+	for w < 4 {
+		t.Assert(tasks[w].Join())
+		w += 1
+	}
+	drv.Close()
+	t.Assert(!drv.IsOpen())
+	t.Equal((*drv.state).hookCloseCalls, 1)
+}

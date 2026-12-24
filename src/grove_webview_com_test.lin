@@ -86,12 +86,28 @@ fun TestComGuidAndVtableAbiLayout(t: ^testing.Test) {
 	let unk = GuidIUnknown()
 	let env = GuidEnvCompletedHandler()
 	let ctrl = GuidControllerCompletedHandler()
+	let ctrl2 = GuidController2()
 	t.Assert(ComGuidEqual(unk, GuidIUnknown()))
 	t.Assert(ComGuidEqual(env, GuidEnvCompletedHandler()))
 	t.Assert(ComGuidEqual(ctrl, GuidControllerCompletedHandler()))
+	t.Assert(ComGuidEqual(ctrl2, GuidController2()))
 	t.Assert(!ComGuidEqual(unk, env))
 	t.Assert(!ComGuidEqual(env, ctrl))
 	t.Assert(!ComGuidEqual(unk, ctrl))
+	t.Assert(!ComGuidEqual(ctrl, ctrl2))
+
+	// Exact byte check for IID_ICoreWebView2Controller2 {C979903E-D4CA-4228-92EB-47EE3FA96EAB}.
+	t.Equal(ctrl2.data1 as I64, 0xC979903E)
+	t.Equal(ctrl2.data2 as I64, 0xD4CA)
+	t.Equal(ctrl2.data3 as I64, 0x4228)
+	t.Equal(ctrl2.data4[0] as I64, 0x92)
+	t.Equal(ctrl2.data4[1] as I64, 0xEB)
+	t.Equal(ctrl2.data4[2] as I64, 0x47)
+	t.Equal(ctrl2.data4[3] as I64, 0xEE)
+	t.Equal(ctrl2.data4[4] as I64, 0x3F)
+	t.Equal(ctrl2.data4[5] as I64, 0xA9)
+	t.Equal(ctrl2.data4[6] as I64, 0x6E)
+	t.Equal(ctrl2.data4[7] as I64, 0xAB)
 
 	// Verified Microsoft WebView2 vtable slot indices.
 	t.Equal(COM_SLOT_QUERY_INTERFACE, 0)
@@ -103,10 +119,22 @@ fun TestComGuidAndVtableAbiLayout(t: ^testing.Test) {
 	t.Equal(WV2_CTRL_PUT_BOUNDS_SLOT, 6)
 	t.Equal(WV2_CTRL_CLOSE_SLOT, 24)
 	t.Equal(WV2_CTRL_GET_CORE_WEBVIEW2_SLOT, 25)
+	t.Equal(WV2_CTRL2_PUT_DEFAULT_BG_COLOR_SLOT, 26)
 	t.Equal(WV2_CORE_GET_SETTINGS_SLOT, 3)
 	t.Equal(WV2_CORE_NAVIGATE_SLOT, 5)
+	t.Equal(WV2_CORE_ADD_SCRIPT_ON_DOC_CREATED_SLOT, 27)
 	t.Equal(WV2_CORE_EXECUTE_SCRIPT_SLOT, 29)
 	t.Equal(WV2_SETTINGS_PUT_DEVTOOLS_SLOT, 12)
+
+	// COREWEBVIEW2_COLOR little-endian layout (A, R, G, B).
+	t.Equal(PackWebView2Color(RgbaColor{
+		r: 0x11u8
+		g: 0x22u8
+		b: 0x33u8
+		a: 0x44u8
+	}) as I64, 0x33221144)
+	// GdkRGBA @ReprC layout check (4 x F64 = 32 bytes).
+	t.Equal(SizeOf[GdkRgba](), 32)
 
 	// Confirm vtable pointer is strictly at offset 0 of ComHandlerObject.
 	let h = match AllocComHandler(COM_HANDLER_ENV, .None, .None) {
