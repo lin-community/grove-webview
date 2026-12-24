@@ -8,7 +8,7 @@ import std.alloc
 import std.ffi as sffi
 
 /// Package version.
-pub const VERSION: String = "0.4.0"
+pub const VERSION: String = "0.4.1"
 
 /// Environment variable overriding the native WebView shared library path.
 pub const ENV_WEBVIEW_LIB: String = "GROVE_WEBVIEW_LIB"

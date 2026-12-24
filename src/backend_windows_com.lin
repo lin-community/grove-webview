@@ -130,6 +130,7 @@ pub fun ComGuidEqual(a: ComGuid, b: ComGuid) -> Bool {
 /// Reads function pointer slot `slotIndex` from a COM object's vtable.
 /// Returns `.None` if `comObj`, its vtable pointer, or the slot entry is null.
 @NoGC
+// SAFETY: Caller must pass null or a valid COM interface pointer whose vtable has at least `slotIndex + 1` entries.
 pub unsafe fun ComGetVtblSlot(comObj: ?*ffi.CVoid, slotIndex: I64) -> ?*ffi.CVoid {
 	if slotIndex < 0 { return .None }
 	let objPtr = match comObj {
@@ -149,6 +150,7 @@ pub unsafe fun ComGetVtblSlot(comObj: ?*ffi.CVoid, slotIndex: I64) -> ?*ffi.CVoi
 
 /// Calls `IUnknown::AddRef` safely on `comObj` (returns `0` on null object/vtable).
 @NoGC
+// SAFETY: Caller must pass null or a valid live COM interface pointer implementing `IUnknown`.
 pub unsafe fun ComSafeAddRef(comObj: ?*ffi.CVoid) -> U32 {
 	let objPtr = match comObj {
 		.Some(p) => p
@@ -167,6 +169,7 @@ pub unsafe fun ComSafeAddRef(comObj: ?*ffi.CVoid) -> U32 {
 
 /// Calls `IUnknown::Release` safely on `comObj` (returns `0` on null object/vtable).
 @NoGC
+// SAFETY: Caller must pass null or a valid COM interface pointer whose caller owns a reference to release.
 pub unsafe fun ComSafeRelease(comObj: ?*ffi.CVoid) -> U32 {
 	let objPtr = match comObj {
 		.Some(p) => p
@@ -418,6 +421,7 @@ pub fun AllocComHandler(kind: I32, freeCtx: ?*ffi.CVoid, onFree: ?ffi.CFunc[(?*f
 /// Transfers ownership of a completed handler's retained `outPtr` to the caller (clearing `ownsOutPtr`
 /// so releasing the handler does not release the caller's pointer).
 @NoGC
+// SAFETY: Caller must pass a valid, exclusively accessed `ComHandlerObject` pointer allocated by this module.
 pub unsafe fun ComHandlerTakeOutPtr(obj: *ComHandlerObject) -> ?*ffi.CVoid {
 	// SAFETY: Caller guarantees valid COM object layout (vtbl at offset 0); pointers checked non-null and refcount updates serialized by gComRefLock.
 	unsafe {

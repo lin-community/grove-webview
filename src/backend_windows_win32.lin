@@ -278,6 +278,7 @@ fun LoadWindowsApi(cfg: WebViewConfig) -> WebView2Api ! dynload.DynError {
 }
 
 @NoGC
+// SAFETY: Caller must pass a valid `ICoreWebView2Controller` pointer and readable `WinRect` pointer on the STA thread.
 unsafe fun ControllerPutBounds(ctrl: *ffi.CVoid, bounds: *WinRect) -> I32 {
 	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {
@@ -292,6 +293,7 @@ unsafe fun ControllerPutBounds(ctrl: *ffi.CVoid, bounds: *WinRect) -> I32 {
 }
 
 @NoGC
+// SAFETY: Caller must pass a valid `ICoreWebView2Controller` pointer on the STA thread.
 unsafe fun ControllerPutVisible(ctrl: *ffi.CVoid, visible: I32) -> I32 {
 	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {
@@ -305,6 +307,7 @@ unsafe fun ControllerPutVisible(ctrl: *ffi.CVoid, visible: I32) -> I32 {
 }
 
 @NoGC
+// SAFETY: Caller must pass a valid `ICoreWebView2Controller` pointer on the STA thread.
 unsafe fun ControllerClose(ctrl: *ffi.CVoid) -> I32 {
 	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {
@@ -318,6 +321,7 @@ unsafe fun ControllerClose(ctrl: *ffi.CVoid) -> I32 {
 }
 
 @NoGC
+// SAFETY: Caller must pass a valid `HWND`, `ICoreWebView2Controller` pointer, and `GetClientRect` address (or 0) on the STA thread.
 unsafe fun SyncControllerBounds(hwnd: *ffi.CVoid, ctrl: *ffi.CVoid, getRectAddr: U64) {
 	if getRectAddr == 0u64 { return }
 	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
@@ -376,6 +380,7 @@ fun GroveWebViewWndProc(hwnd: ?*ffi.CVoid, msg: U32, wParam: USize, lParam: ISiz
 	}
 }
 
+// SAFETY: Caller must pass a uniquely owned, non-null `WinWebViewHost` pointer once during teardown on the owning STA thread.
 unsafe fun CleanupWinHost(hostPtr: *WinWebViewHost) {
 	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {
@@ -422,6 +427,7 @@ unsafe fun CleanupWinHost(hostPtr: *WinWebViewHost) {
 	}
 }
 
+// SAFETY: Caller must pass a valid `WebView2Api` and live `ComHandlerObject` pointer on the owning STA thread.
 unsafe fun PumpStaUntilHandlerDone(api: WebView2Api, handler: *ComHandlerObject) -> Bool {
 	// SAFETY: Win32 function pointer resolved via dynload; HWND/COM/RECT/MSG pointers are valid for the synchronous STA C-ABI call.
 	unsafe {

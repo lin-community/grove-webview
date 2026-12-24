@@ -457,6 +457,7 @@ fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveErro
 		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.windows.eval_js", "missing WebView2 host handle"))
 	}
 	let hostPtr = rawHost as *WinWebViewHost
+	// SAFETY: `rawHost` is the non-null heap-allocated `WinWebViewHost` owned by this open WebView handle.
 	let corePtr = match unsafe (*hostPtr).webView {
 		.Some(p) => p
 		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.windows.eval_js", "ICoreWebView2 is not initialized"))
