@@ -40,7 +40,7 @@ fun OptSymUnixLock(handle: dynload.DynHandle, name: String) -> ?dynload.DynSymbo
 }
 
 fun GetUnixLockRegistry() -> dynload.SafeRegistry[UnixLockApi] {
-	gUnixLockRegLock.With(() => {
+	gUnixLockRegLock.With { =>
 		match gUnixLockRegSlot.TryRecv() {
 			.Ok(reg) => {
 				_ = gUnixLockRegSlot.TrySend(reg)
@@ -52,7 +52,7 @@ fun GetUnixLockRegistry() -> dynload.SafeRegistry[UnixLockApi] {
 				reg
 			}
 		}
-	})
+	}
 }
 
 fun ResolveUnixLockApi(handle: dynload.DynHandle, path: String) -> UnixLockApi ! dynload.DynError {
@@ -78,7 +78,11 @@ fun LoadUnixLockApi() -> UnixLockApi ! dynload.DynError {
 	match reg.Current() {
 		.Some(api) => .Ok(api)
 		.None => {
-			let cands: List[String] = if BuildTarget.OS == .MacOS { ["/usr/lib/libSystem.B.dylib", "libSystem.B.dylib"] } else { ["libc.so.6", "libc.so"] }
+			let cands: List[String] = if BuildTarget.OS == .MacOS {
+				["/usr/lib/libSystem.B.dylib", "libSystem.B.dylib"]
+			} else {
+				["libc.so.6", "libc.so"]
+			}
 			reg.LoadCandidates(cands, ResolveUnixLockApi)
 		}
 	}
@@ -95,17 +99,19 @@ fun EnsureUnixLockFileExists(api: UnixLockApi, lockPath: String) {
 	}
 	let fopenFn = fopenSym.AsFunc[(*U8, *U8) -> ?*ffi.CVoid]()
 	let fcloseFn = fcloseSym.AsFunc[(*ffi.CVoid) -> I32]()
-	_ = WithCStringCode(lockPath, (cpath) => {
-		_ = WithCStringCode("ab", (cmode) => {
-			// SAFETY: `fopen` and `fclose` are resolved from libc via dynload; `cpath` and `cmode` are live NUL-terminated C strings.
-			if let .Some(fp) = unsafe { fopenFn.Call(cpath, cmode) } {
+	_ = WithCStringCode(lockPath) { cpath =>
+		_ = WithCStringCode("ab") { cmode =>
+			if let .Some(fp) = unsafe {
+				// SAFETY: `fopen` and `fclose` are resolved from libc via dynload; `cpath` and `cmode` are live NUL-terminated C strings.
+				fopenFn.Call(cpath, cmode)
+			} {
 				// SAFETY: `fp` was returned non-null by `fopen` and is closed exactly once here.
 				_ = unsafe { fcloseFn.Call(fp) }
 			}
 			0
-		})
+		}
 		0
-	})
+	}
 }
 
 fun AcquireUnixSingleInstanceLock(appId: String) -> SingleInstanceToken ! err.GroveError {
@@ -119,20 +125,18 @@ fun AcquireUnixSingleInstanceLock(appId: String) -> SingleInstanceToken ! err.Gr
 	let closeFn = api.closeSym.AsFunc[(I32) -> I32]()
 	let flags = UNIX_O_RDWR | UNIX_O_CLOEXEC
 
-	var fd = WithCStringCode(lockPath, (cpath) => {
-		// SAFETY: `open` is resolved from libc via dynload; omitting `O_CREAT` guarantees no variadic 3rd argument is read.
+	var fd = WithCStringCode(lockPath) { cpath =>
 		unsafe {
 			openFn.Call(cpath, flags)
 		}
-	})
+	}
 	if fd < 0 {
 		EnsureUnixLockFileExists(api, lockPath)
-		fd = WithCStringCode(lockPath, (cpath) => {
-			// SAFETY: `open` is resolved from libc via dynload; omitting `O_CREAT` guarantees no variadic 3rd argument is read.
+		fd = WithCStringCode(lockPath) { cpath =>
 			unsafe {
 				openFn.Call(cpath, flags)
 			}
-		})
+		}
 	}
 	if fd < 0 {
 		return .Err(err.GroveError.New(.Unsupported, "webview.single_instance", "failed to open single-instance lock file"))
@@ -143,7 +147,11 @@ fun AcquireUnixSingleInstanceLock(appId: String) -> SingleInstanceToken ! err.Gr
 	if rc != 0 {
 		// SAFETY: `fd` is owned here and must be closed on lock contention without affecting the existing lock holder.
 		_ = unsafe { closeFn.Call(fd) }
-		return .Err(err.GroveError.New(.LimitExceeded, "webview.single_instance", "another instance is already running for appId: " + appId))
+		return .Err(err.GroveError.New(
+			.LimitExceeded,
+			"webview.single_instance",
+			"another instance is already running for appId: " + appId,
+		))
 	}
 	if let .Some(fchmodSym) = api.fchmodSym {
 		let fchmodFn = fchmodSym.AsFunc[(I32, U32) -> I32]()
@@ -154,7 +162,9 @@ fun AcquireUnixSingleInstanceLock(appId: String) -> SingleInstanceToken ! err.Gr
 }
 
 fun ReleaseUnixSingleInstanceLock(fd: I32) {
-	if fd < 0 { return }
+	if fd < 0 {
+		return
+	}
 	let api = match LoadUnixLockApi() {
 		.Ok(a) => a
 		.Err(_) => return

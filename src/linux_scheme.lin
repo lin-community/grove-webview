@@ -13,7 +13,14 @@ const WIN_CMD_MINIMIZE: I32 = 5
 const WIN_CMD_MAXIMIZE: I32 = 6
 const WIN_CMD_FULLSCREEN: I32 = 7
 
-fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I64, height: I64, flag: Bool) -> Unit ! err.GroveError {
+fun PlatformWindowControl(
+	window: ?*ffi.CVoid,
+	cmd: I32,
+	title: String,
+	width: I64,
+	height: I64,
+	flag: Bool,
+) -> Unit ! err.GroveError {
 	let win = match window {
 		.Some(w) => w
 		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.linux.window", "window handle is not open"))
@@ -45,13 +52,13 @@ fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I
 	if cmd == WIN_CMD_TITLE {
 		try ValidateCStringField("title", title, MAX_TITLE_BYTES, false)
 		let setTitleFn = api.gtkWindowSetTitle.AsFunc[(*ffi.CVoid, *U8) -> Unit]()
-		_ = WithCStringCode(title, (ctitle) => {
-			// SAFETY: `win` is a live `GtkWindow*` and `ctitle` is NUL-terminated for the call duration.
+		_ = WithCStringCode(title) { ctitle =>
 			unsafe {
+				// SAFETY: `win` is a live `GtkWindow*` and `ctitle` is NUL-terminated for the call duration.
 				setTitleFn.Call(win, ctitle)
 			}
 			0
-		})
+		}
 		return .Ok(.())
 	}
 	if cmd == WIN_CMD_RESIZE {
@@ -101,7 +108,11 @@ fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I
 		return .Ok(.())
 	}
 	if cmd == WIN_CMD_FULLSCREEN {
-		let symOpt = if flag { api.gtkWindowFullscreen } else { api.gtkWindowUnfullscreen }
+		let symOpt = if flag {
+			api.gtkWindowFullscreen
+		} else {
+			api.gtkWindowUnfullscreen
+		}
 		let sym = match symOpt {
 			.Some(s) => s
 			.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.fullscreen", "missing GTK fullscreen symbol"))

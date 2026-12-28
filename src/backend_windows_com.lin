@@ -5,7 +5,7 @@
 
 import core.atomic
 import core.ffi
-import std.alloc
+import core.alloc
 
 // --- COM / Win32 Constants ---
 
@@ -102,7 +102,7 @@ pub fun GuidController2() -> ComGuid {
 /// Packs `RgbaColor` into little-endian `COREWEBVIEW2_COLOR` (`struct { BYTE A, R, G, B; }`).
 @NoGC
 pub fun PackWebView2Color(c: RgbaColor) -> U32 {
-	c.a as U32 | c.r as U32 << 8 | c.g as U32 << 16 | c.b as U32 << 24
+	(c.a as U32) | ((c.r as U32) << 8) | ((c.g as U32) << 16) | ((c.b as U32) << 24)
 }
 
 /// Returns `true` if `hr` indicates COM success (`hr >= 0`).
@@ -119,7 +119,9 @@ pub fun ComGuidEqual(a: ComGuid, b: ComGuid) -> Bool {
 	}
 	var i: I64 = 0
 	for i < 8 {
-		if a.data4[i] != b.data4[i] { return false }
+		if a.data4[i] != b.data4[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -132,7 +134,9 @@ pub fun ComGuidEqual(a: ComGuid, b: ComGuid) -> Bool {
 @NoGC
 // SAFETY: Caller must pass null or a valid COM interface pointer whose vtable has at least `slotIndex + 1` entries.
 pub unsafe fun ComGetVtblSlot(comObj: ?*ffi.CVoid, slotIndex: I64) -> ?*ffi.CVoid {
-	if slotIndex < 0 { return .None }
+	if slotIndex < 0 {
+		return .None
+	}
 	let objPtr = match comObj {
 		.Some(p) => p
 		.None => return .None
@@ -140,10 +144,14 @@ pub unsafe fun ComGetVtblSlot(comObj: ?*ffi.CVoid, slotIndex: I64) -> ?*ffi.CVoi
 	// SAFETY: Caller guarantees valid COM object layout (vtbl at offset 0); pointers checked non-null and refcount updates serialized by gComRefLock.
 	unsafe {
 		let vtblAddr = *(objPtr as *USize)
-		if vtblAddr == 0 as USize { return .None }
+		if vtblAddr == 0 as USize {
+			return .None
+		}
 		let slotPtr = vtblAddr as *USize + slotIndex
 		let fnAddr = *slotPtr
-		if fnAddr == 0 as USize { return .None }
+		if fnAddr == 0 as USize {
+			return .None
+		}
 		.Some(fnAddr as *ffi.CVoid)
 	}
 }
@@ -229,7 +237,9 @@ fun ReleaseComRefGuard() {
 
 @NoGC
 fun ComHandlerMatchesIid(kind: I32, iid: ComGuid) -> Bool {
-	if ComGuidEqual(iid, GuidIUnknown()) { return true }
+	if ComGuidEqual(iid, GuidIUnknown()) {
+		return true
+	}
 	if kind == COM_HANDLER_ENV {
 		return ComGuidEqual(iid, GuidEnvCompletedHandler())
 	}
@@ -262,7 +272,9 @@ pub fun ComHandlerQueryInterface(selfPtr: ?*ffi.CVoid, riid: ?*ComGuid, ppvObjec
 	unsafe {
 		let obj = rawSelf as *ComHandlerObject
 		let iid = *iidPtr
-		if !ComHandlerMatchesIid((*obj).kind, iid) { return COM_E_NOINTERFACE }
+		if !ComHandlerMatchesIid((*obj).kind, iid) {
+			return COM_E_NOINTERFACE
+		}
 		_ = ComHandlerAddRef(selfPtr)
 		*outSlot = selfPtr
 		COM_S_OK
@@ -359,7 +371,9 @@ let gComHandlerVtblAddr: atomic.U64 = atomic.U64.New(0)
 @NoGC
 pub fun GetComHandlerVtbl() -> ?*ComHandlerVtbl {
 	let cached = gComHandlerVtblAddr.Load()
-	if cached != 0u64 { return .Some(cached as USize as *ComHandlerVtbl) }
+	if cached != 0u64 {
+		return .Some(cached as USize as *ComHandlerVtbl)
+	}
 	if gComHandlerVtblInit.CompareExchange(0, 1) {
 		// SAFETY: Caller guarantees valid COM object layout (vtbl at offset 0); pointers checked non-null and refcount updates serialized by gComRefLock.
 		let vtblPtr = match unsafe alloc.TryAlloc[ComHandlerVtbl](1) {
@@ -385,13 +399,19 @@ pub fun GetComHandlerVtbl() -> ?*ComHandlerVtbl {
 	for gComHandlerVtblInit.Load() == 1 {
 	}
 	let ready = gComHandlerVtblAddr.Load()
-	if ready == 0u64 { return .None }
+	if ready == 0u64 {
+		return .None
+	}
 	.Some(ready as USize as *ComHandlerVtbl)
 }
 
 /// Allocates a new unmanaged `ComHandlerObject` with initial `refCount = 1`.
 @NoGC
-pub fun AllocComHandler(kind: I32, freeCtx: ?*ffi.CVoid, onFree: ?ffi.CFunc[(?*ffi.CVoid) -> Unit]) -> ?*ComHandlerObject {
+pub fun AllocComHandler(
+	kind: I32,
+	freeCtx: ?*ffi.CVoid,
+	onFree: ?ffi.CFunc[(?*ffi.CVoid) -> Unit],
+) -> ?*ComHandlerObject {
 	let vtbl = match GetComHandlerVtbl() {
 		.Some(v) => v
 		.None => return .None

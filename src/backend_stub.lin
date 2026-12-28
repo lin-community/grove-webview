@@ -40,7 +40,14 @@ const WIN_CMD_MINIMIZE: I32 = 5
 const WIN_CMD_MAXIMIZE: I32 = 6
 const WIN_CMD_FULLSCREEN: I32 = 7
 
-fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I64, height: I64, flag: Bool) -> Unit ! err.GroveError {
+fun PlatformWindowControl(
+	window: ?*ffi.CVoid,
+	cmd: I32,
+	title: String,
+	width: I64,
+	height: I64,
+	flag: Bool,
+) -> Unit ! err.GroveError {
 	_ = window
 	_ = cmd
 	_ = title
@@ -62,8 +69,7 @@ fun PlatformRunEventLoop(window: ?*ffi.CVoid, webView: ?*ffi.CVoid, isHidden: ()
 	.Err(err.GroveError.New(.Unsupported, "webview.event_loop", "native event loop is unsupported on this target"))
 }
 
-fun PlatformRequestEventLoopQuit() {
-}
+fun PlatformRequestEventLoopQuit() {}
 
 fun PlatformAcquireSingleInstance(appId: String) -> SingleInstanceToken ! err.GroveError {
 	_ = appId

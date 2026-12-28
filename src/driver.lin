@@ -259,12 +259,12 @@ def NativeWebViewDriver {
 			}
 			return .Ok(.())
 		}
-		let loopRes = PlatformRunEventLoop(win, view, () => {
+		let loopRes = PlatformRunEventLoop(win, view) { =>
 			self.lock.Lock()
 			let h = (*statePtr).explicitlyHidden
 			self.lock.Unlock()
 			h
-		})
+		}
 		var winToClose: ?*ffi.CVoid = .None
 		var viewToClose: ?*ffi.CVoid = .None
 		var siHandle: ?*ffi.CVoid = .None
@@ -404,7 +404,9 @@ def NativeWebViewDriver: webview.WebViewDriver {
 		(*self.state).windowHandle = handles.window
 		(*self.state).webViewHandle = handles.webView
 		self.lock.Unlock()
-		if cfg.runEventLoop { return self.RunEventLoop() }
+		if cfg.runEventLoop {
+			return self.RunEventLoop()
+		}
 		.Ok(.())
 	}
 
@@ -439,7 +441,9 @@ def NativeWebViewDriver: webview.WebViewDriver {
 			return .Ok(.())
 		}
 		self.lock.Unlock()
-		if exitedNormally && !closed { return .Ok(.()) }
+		if exitedNormally && !closed {
+			return .Ok(.())
+		}
 		if !isOpen {
 			return .Err(err.GroveError.New(.InvalidInput, "webview.eval_js", "driver window is not open"))
 		}
@@ -475,7 +479,9 @@ def NativeWebViewDriver: webview.WebViewDriver {
 		if siHandle != .None || siFd >= 0 {
 			PlatformReleaseSingleInstance(siHandle, siFd)
 		}
-		if hookClose { return }
+		if hookClose {
+			return
+		}
 		PlatformRequestEventLoopQuit()
 		if winToClose != .None || viewToClose != .None {
 			PlatformCloseWindow(winToClose, viewToClose)

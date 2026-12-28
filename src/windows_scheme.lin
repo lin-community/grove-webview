@@ -5,7 +5,7 @@
 import core.ffi
 import dynload
 import grove.err
-import std.alloc
+import core.alloc
 
 const WIN_CMD_SHOW: I32 = 1
 const WIN_CMD_HIDE: I32 = 2
@@ -15,7 +15,14 @@ const WIN_CMD_MINIMIZE: I32 = 5
 const WIN_CMD_MAXIMIZE: I32 = 6
 const WIN_CMD_FULLSCREEN: I32 = 7
 
-fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I64, height: I64, flag: Bool) -> Unit ! err.GroveError {
+fun PlatformWindowControl(
+	window: ?*ffi.CVoid,
+	cmd: I32,
+	title: String,
+	width: I64,
+	height: I64,
+	flag: Bool,
+) -> Unit ! err.GroveError {
 	let hwnd = match window {
 		.Some(h) => h
 		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.windows.window", "window handle is not open"))
@@ -73,7 +80,9 @@ fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I
 		}
 		let posFn = posSym.AsFunc[(*ffi.CVoid, ?*ffi.CVoid, I32, I32, I32, I32, U32) -> I32]()
 		// SAFETY: `SetWindowPos` triggers `WM_SIZE`, which invokes `SyncControllerBounds`.
-		_ = unsafe { posFn.Call(hwnd, .None, 0, 0, width as I32, height as I32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }
+		_ = unsafe {
+			posFn.Call(hwnd, .None, 0, 0, width as I32, height as I32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)
+		}
 		return .Ok(.())
 	}
 	if cmd == WIN_CMD_FULLSCREEN {
@@ -120,25 +129,33 @@ fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I
 				gWinSavedRectB.Store(rc.bottom as I64)
 			}
 			// SAFETY: Clears overlapped window chrome bits for borderless fullscreen.
-			let nextStyle = curStyle & ~WS_OVERLAPPEDWINDOW | WS_POPUP
-			_ = unsafe { setLongFn.Call(hwnd, GWL_STYLE, nextStyle as USize as ISize) }
+			let nextStyle = (curStyle & ~WS_OVERLAPPEDWINDOW) | WS_POPUP
+			_ = unsafe {
+				setLongFn.Call(hwnd, GWL_STYLE, nextStyle as USize as ISize)
+			}
 			// SAFETY: Queries primary monitor dimensions via `GetSystemMetrics`.
 			let sw = unsafe { metricFn.Call(SM_CXSCREEN) }
 			// SAFETY: Queries primary monitor height via `GetSystemMetrics`.
 			let sh = unsafe { metricFn.Call(SM_CYSCREEN) }
 			// SAFETY: Resizes window to cover primary screen and applies style frame change.
-			_ = unsafe { posFn.Call(hwnd, .None, 0, 0, sw, sh, SWP_NOZORDER | SWP_FRAMECHANGED) }
+			_ = unsafe {
+				posFn.Call(hwnd, .None, 0, 0, sw, sh, SWP_NOZORDER | SWP_FRAMECHANGED)
+			}
 			gWinIsFullscreen.Store(true)
 		} else if !flag && gWinIsFullscreen.Load() {
 			let savedStyle = gWinSavedStyle.Load() as U32
 			// SAFETY: Restores saved Win32 window style.
-			_ = unsafe { setLongFn.Call(hwnd, GWL_STYLE, savedStyle as USize as ISize) }
+			_ = unsafe {
+				setLongFn.Call(hwnd, GWL_STYLE, savedStyle as USize as ISize)
+			}
 			let l = gWinSavedRectL.Load() as I32
 			let t = gWinSavedRectT.Load() as I32
 			let w = (gWinSavedRectR.Load() - gWinSavedRectL.Load()) as I32
 			let h = (gWinSavedRectB.Load() - gWinSavedRectT.Load()) as I32
 			// SAFETY: Restores saved window bounds and frame.
-			_ = unsafe { posFn.Call(hwnd, .None, l, t, w, h, SWP_NOZORDER | SWP_FRAMECHANGED) }
+			_ = unsafe {
+				posFn.Call(hwnd, .None, l, t, w, h, SWP_NOZORDER | SWP_FRAMECHANGED)
+			}
 			gWinIsFullscreen.Store(false)
 		}
 		return .Ok(.())
@@ -190,7 +207,11 @@ fun PlatformAcquireSingleInstance(appId: String) -> SingleInstanceToken ! err.Gr
 	if unsafe { getErrFn.Call() } == ERROR_ALREADY_EXISTS {
 		// SAFETY: Closes duplicate mutex handle returned on conflict.
 		_ = unsafe { closeFn.Call(handle) }
-		return .Err(err.GroveError.New(.LimitExceeded, "webview.single_instance", "another instance is already running for appId: " + appId))
+		return .Err(err.GroveError.New(
+			.LimitExceeded,
+			"webview.single_instance",
+			"another instance is already running for appId: " + appId,
+		))
 	}
 	.Ok(SingleInstanceToken{ handle: .Some(handle); fd: -1 })
 }

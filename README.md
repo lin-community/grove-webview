@@ -1,12 +1,12 @@
 # grove-webview
 
-Thin cross-platform native WebView **FFI plugin** for [`grove.webview`](https://github.com/lin-community/grove) built on [`dynload`](https://github.com/lin-community/dynload) and `std.ffi` for [Lin](https://github.com/linlang-dev/lin) (`>= 0.21.0`).
+Thin cross-platform native WebView **FFI plugin** for [`grove.webview`](https://github.com/lin-community/grove) built on [`dynload`](https://github.com/lin-community/dynload) and `std.ffi` for [Lin](https://github.com/linlang-dev/lin) (`>= 0.22.0`).
 
 > **Note:** This package is an **FFI plugin** (not `[pure]`). All pure-Lin desktop shell logic — routing, fail-closed capability allowlists, 256-bit launch-token security, IPC dispatch, and headless mock testing — stays inside `grove.webview`.
 
 ## Features
 
-- **Native OS WebView Probing & Loading (`dynload@0.1.2`)**:
+- **Native OS WebView Probing & Loading (`dynload@0.1.5`)**:
   - **Windows**: `WebView2Loader.dll` (`webview2`) via `dynload.SafeRegistry`, paired with a minimal C-ABI COM completion-handler vtable (`IUnknown` + `ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler` + `ICoreWebView2CreateCoreWebView2ControllerCompletedHandler`), UTF-16LE `LPCWSTR` encoder, `SetWindowTextW` Unicode title fix, `AddScriptToExecuteOnDocumentCreated` (slot 27) main-frame preload before `Navigate`, `ICoreWebView2Controller2::put_DefaultBackgroundColor` (slot 26, graceful degrade on `E_NOINTERFACE`), `frameless` (`WS_POPUP`), full 7/7 window controls, `CreateMutexW` single-instance lock, Win32 STA event loop (`GetMessageA`/`TranslateMessage`/`DispatchMessageA`), `ExecuteScript`, and reverse-order cleanup on every failure path.
   - **macOS**: `libobjc.A.dylib` + `AppKit.framework` / `WebKit.framework` (`wkwebview`, `NSApplication` + `NSWindow` + `WKWebView`), with `WKWebViewConfiguration` + `WKUserScript` (`AtDocumentStart`, `forMainFrameOnly: true`) preload before `loadRequest:`, `allowDevTools` (`developerExtrasEnabled`), `frameless` (`NSWindowStyleMaskBorderless`), `backgroundColorHex` (`setBackgroundColor:` + `drawsBackground = NO`), `nextEventMatchingMask:` event loop (with minimize/hide anti-exit guard), Dock `setBadgeLabel:`, POSIX `open` + `flock` single-instance lock (`src/unix_lock.lin`), full 7/7 window controls, GCD main-thread dispatch, and deterministic `stopLoading` → `setContentView: nil` → `orderOut:` → `close` → `release`.
   - **Linux**: `libwebkit2gtk-4.1.so.0` → `libwebkit2gtk-4.0.so.0` + `libgtk-3.so.0` (`webkit2gtk`), using `gtk_init_check`, `webkit_user_script_new` (`TOP_FRAME`, `AT_DOCUMENT_START`) preload before `webkit_web_view_load_uri`, `gtk_window_set_decorated(0)` for `frameless`, 32-byte `GdkRgba` `webkit_web_view_set_background_color`, full 7/7 window controls (live `gtk_window_resize`, `Hide`, `Minimize`, `Maximize`, `SetFullscreen`), POSIX `open` + `flock` single-instance lock, `gtk_main()` event loop with `destroy` → safe `gtk_main_quit`, `g_idle_add` dispatch, and bounded event draining on shutdown.
@@ -29,8 +29,8 @@ Thin cross-platform native WebView **FFI plugin** for [`grove.webview`](https://
 
 ```toml
 [dependencies]
-"lin-community/grove" = ">=0.5.1"
-grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.4.0" }
+"lin-community/grove" = { version = ">=0.7.0", features = ["webview"] }
+grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.5.0" }
 ```
 
 ```lin

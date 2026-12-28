@@ -104,7 +104,15 @@ fun BuildMacWebViewConfig(api: ObjcApi, args: WindowInitArgs) -> ?*ffi.CVoid {
 								// SAFETY: `scriptCls` and `selAlloc` are valid ObjC runtime pointers.
 								if let .Some(scriptAlloc) = unsafe { msg0.Call(scriptCls, selAlloc) } {
 									// SAFETY: Initializes `WKUserScript` at document start for main frame only.
-									if let .Some(userScript) = unsafe { msgInitScript.Call(scriptAlloc, selInitScript, nsSrc, WK_INJECT_AT_DOC_START, true) } {
+									if let .Some(userScript) = unsafe {
+										msgInitScript.Call(
+											scriptAlloc,
+											selInitScript,
+											nsSrc,
+											WK_INJECT_AT_DOC_START,
+											true,
+										)
+									} {
 										// SAFETY: `ucc` retains `userScript`; we release our alloc ref immediately after.
 										unsafe {
 											msgVoid1.Call(ucc, selAddScript, .Some(userScript))
@@ -256,7 +264,19 @@ fun CreateMacWindowAndWebView(api: ObjcApi, args: WindowInitArgs) -> PlatformHan
 		.None => return .Err(err.GroveError.New(.Internal, "webview.macos.open", "NSWindow alloc returned nil"))
 	}
 	// SAFETY: `winAlloc` is initialized with `CGRect` (4 `F64`s) matching ARM64/x86_64 macOS ABI.
-	let window = match unsafe { msgInitWin.Call(winAlloc, selInitWin, 0.0, 0.0, args.width as F64, args.height as F64, styleMask, NS_BACKING_BUFFERED, false) } {
+	let window = match unsafe {
+		msgInitWin.Call(
+			winAlloc,
+			selInitWin,
+			0.0,
+			0.0,
+			args.width as F64,
+			args.height as F64,
+			styleMask,
+			NS_BACKING_BUFFERED,
+			false,
+		)
+	} {
 		.Some(w) => w
 		.None => {
 			ReleaseObjcObject(api, .Some(winAlloc))
@@ -297,7 +317,9 @@ fun CreateMacWindowAndWebView(api: ObjcApi, args: WindowInitArgs) -> PlatformHan
 	let webViewOpt: ?*ffi.CVoid = match wkCfgOpt {
 		.Some(wkCfg) => match RegisterObjcSel(api.selRegisterName, "initWithFrame:configuration:") {
 			// SAFETY: `CGRect` (4 `F64`s) + `WKWebViewConfiguration*` matches ARM64/x86_64 macOS ABI.
-			.Some(selInitWk) => unsafe { msgInitWk.Call(wkAlloc, selInitWk, 0.0, 0.0, args.width as F64, args.height as F64, wkCfg) }
+			.Some(selInitWk) => unsafe {
+				msgInitWk.Call(wkAlloc, selInitWk, 0.0, 0.0, args.width as F64, args.height as F64, wkCfg)
+			}
 			// SAFETY: Fallback initializer when `initWithFrame:configuration:` is absent.
 			.None => unsafe { msg0.Call(wkAlloc, selInit) }
 		}
@@ -437,7 +459,9 @@ fun PlatformRunEventLoop(window: ?*ffi.CVoid, webView: ?*ffi.CVoid, isHidden: ()
 		// SAFETY: Creates a 50ms deadline date so `mach_msg` sleeps with zero CPU spin.
 		let untilDate = unsafe { msgDate.Call(nsDateCls, selDateSince, 0.05) }
 		// SAFETY: Dequeues the next AppKit event on the main thread.
-		if let .Some(ev) = unsafe { msgNext.Call(app, selNextEv, NS_EVENT_MASK_ANY, untilDate, mode, true) } {
+		if let .Some(ev) = unsafe {
+			msgNext.Call(app, selNextEv, NS_EVENT_MASK_ANY, untilDate, mode, true)
+		} {
 			// SAFETY: Dispatches `ev` through `NSApplication`.
 			unsafe {
 				msgVoid1.Call(app, selSendEv, ev)
@@ -455,7 +479,9 @@ fun PlatformRunEventLoop(window: ?*ffi.CVoid, webView: ?*ffi.CVoid, isHidden: ()
 				}
 			}
 		}
-		if gMacQuitFlag.Load() { break }
+		if gMacQuitFlag.Load() {
+			break
+		}
 		if let .Some(win) = window {
 			if !isHidden() {
 				var visible = true
@@ -468,7 +494,9 @@ fun PlatformRunEventLoop(window: ?*ffi.CVoid, webView: ?*ffi.CVoid, isHidden: ()
 					// SAFETY: Queries `[window isMiniaturized]` on a live retained `NSWindow*`.
 					miniaturized = unsafe { msgBool.Call(win, sm) != 0u8 }
 				}
-				if !visible && !miniaturized { break }
+				if !visible && !miniaturized {
+					break
+				}
 			}
 		}
 	}

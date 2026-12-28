@@ -45,6 +45,7 @@ rev = "bc430642ee2e21ce8ab2798a79640bbb1e2e4e03"
 pkg = "lin-community/grove"
 version = "0.5.1"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["bytes", "cron", "decimal", "gzip", "json_schema", "kv", "progress", "regex", "router", "table", "tar", "toml", "tzdb", "url", "ws", "yaml"]
 
 [[package]]
 name = "gzip"
@@ -54,6 +55,7 @@ rev = "120f690fb0e07289c10953b99d0f50c09283b283"
 pkg = "lin-community/gzip"
 version = "0.2.6"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["bytes"]
 
 [[package]]
 name = "json_schema"
@@ -63,6 +65,7 @@ rev = "abbe193364082c30da157269788cbeed65da3af2"
 pkg = "lin-community/json-schema"
 version = "0.1.1"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["regex"]
 
 [[package]]
 name = "kv"
@@ -117,6 +120,7 @@ rev = "1a56adbbb635491c561bcf9641e87805611f16e5"
 pkg = "lin-community/tar"
 version = "0.1.11"
 registry = "https://linlang-dev.github.io/packages"
+deps = ["bytes"]
 
 [[package]]
 name = "toml"

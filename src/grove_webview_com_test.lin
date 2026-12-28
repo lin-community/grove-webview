@@ -1,7 +1,7 @@
 @file:When(BuildTarget.IS_TEST)
 
 import core.ffi
-import std.alloc
+import core.alloc
 import std.testing
 
 @ReprC
@@ -127,12 +127,15 @@ fun TestComGuidAndVtableAbiLayout(t: ^testing.Test) {
 	t.Equal(WV2_SETTINGS_PUT_DEVTOOLS_SLOT, 12)
 
 	// COREWEBVIEW2_COLOR little-endian layout (A, R, G, B).
-	t.Equal(PackWebView2Color(RgbaColor{
-		r: 0x11u8
-		g: 0x22u8
-		b: 0x33u8
-		a: 0x44u8
-	}) as I64, 0x33221144)
+	t.Equal(
+		PackWebView2Color(RgbaColor{
+			r: 0x11u8
+			g: 0x22u8
+			b: 0x33u8
+			a: 0x44u8
+		}) as I64,
+		0x33221144,
+	)
 	// GdkRGBA @ReprC layout check (4 x F64 = 32 bytes).
 	t.Equal(SizeOf[GdkRgba](), 32)
 

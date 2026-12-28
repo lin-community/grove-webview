@@ -78,7 +78,11 @@ fun TestConcurrentProbeValidateAndCloseRace(t: ^testing.Test) {
 				if status.available {
 					ok = false
 				}
-				let goodUrl = if i % 2 == 0 { "http://127.0.0.1:8080/index.html" } else { "http://localhost:5173/app" }
+				let goodUrl = if i % 2 == 0 {
+					"http://127.0.0.1:8080/index.html"
+				} else {
+					"http://localhost:5173/app"
+				}
 				match ValidateLaunchUrl(goodUrl, false) {
 					.Ok(_) => {}
 					.Err(_) => {
@@ -217,7 +221,7 @@ fun TestEscapeJsEvalPayload(t: ^testing.Test) {
 	let input = "const s = \"a\\b\"; 'c'\r\n\t</script>" + ctrls
 	match EscapeJsEvalPayload(input) {
 		.Ok(esc) => {
-			t.Equal(esc, "const s = \\\"a\\\\b\\\"; \\'c\\'\\r\\n\\t<\\/script>\\x01\\x7f")
+			t.Equal(esc, #"const s = \"a\\b\"; \'c\'\r\n\t<\/script>\x01\x7f"#)
 			t.Assert(!esc.Contains("\n"))
 			t.Assert(!esc.Contains("\r"))
 			t.Assert(!esc.Contains("</"))
@@ -229,7 +233,7 @@ fun TestEscapeJsEvalPayload(t: ^testing.Test) {
 	let sepBytes: List[U8] = [0xE2u8, 0x80u8, 0xA8u8, 0xE2u8, 0x80u8, 0xA9u8]
 	let seps = String.FromBytes(sepBytes.AsSlice())
 	match EscapeJsEvalPayload(seps) {
-		.Ok(esc) => t.Equal(esc, "\\u2028\\u2029")
+		.Ok(esc) => t.Equal(esc, #"\u2028\u2029"#)
 		.Err(e) => t.Fail("unexpected error: " + e.ToString())
 	}
 }
@@ -309,7 +313,8 @@ fun TestBuildWindowInitArgsAndTraitLifecycle(t: ^testing.Test) {
 fun TestProbeRuntimeStructureNoPanic(t: ^testing.Test) {
 	let status = ProbeRuntime()
 	if status.available {
-		let validBackend = status.backend == "webview2" || status.backend == "wkwebview" || status.backend == "webkit2gtk"
+		let validBackend = status.backend == "webview2" || status.backend == "wkwebview" ||
+			status.backend == "webkit2gtk"
 		t.Assert(validBackend, "unexpected backend: " + status.backend)
 		t.Assert(status.libraryPath.Len() > 0)
 	} else {
@@ -438,7 +443,11 @@ fun TestNativeSchemeAllowlistAndWindowControls(t: ^testing.Test) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("lin://app must pass, got: " + e.ToString())
 	}
-	let badLin: List[String] = ["lin://evil/index.html", "lin://app@evil/index.html", "lin://app.evil.com/index.html", "lin://app:80/index.html", "lin://app/../secret", "lin://app/%2e%2e/secret", "lin://app/a\\b", "lin://app/%5csecret"]
+	let badLin: List[String] = [
+		"lin://evil/index.html", "lin://app@evil/index.html", "lin://app.evil.com/index.html",
+		"lin://app:80/index.html", "lin://app/../secret", "lin://app/%2e%2e/secret",
+		"lin://app/a\\b", "lin://app/%5csecret",
+	]
 	for u in badLin {
 		match ValidateLaunchUrlWithScheme(u, false, true) {
 			.Ok(_) => t.Fail("bad lin:// URL must fail: " + u)
@@ -510,7 +519,9 @@ fun TestNativeSchemeAllowlistAndWindowControls(t: ^testing.Test) {
 @Test
 fun TestParseHexColorRgbaMatrix(t: ^testing.Test) {
 	// Invalid inputs all return .None.
-	let badColors: List[String] = ["", "#fff", "#112233gg", "112233", "#12345", "#1234567", "#123456789", "#gggggg"]
+	let badColors: List[String] = [
+		"", "#fff", "#112233gg", "112233", "#12345", "#1234567", "#123456789", "#gggggg",
+	]
 	for bad in badColors {
 		match ParseHexColorRgba(bad) {
 			.Some(_) => t.Fail("expected .None for invalid color: " + bad)
@@ -658,7 +669,9 @@ fun TestSingleInstanceLockContentionAndValidation(t: ^testing.Test) {
 	match d1.AcquireSingleInstance(lockId) {
 		.Ok(_) => {}
 		.Err(e) => {
-			if e.KindName() == "Unsupported" { return }
+			if e.KindName() == "Unsupported" {
+				return
+			}
 			t.Fail("1st AcquireSingleInstance failed: " + e.ToString())
 			return
 		}

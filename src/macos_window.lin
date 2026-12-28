@@ -15,7 +15,14 @@ const WIN_CMD_MINIMIZE: I32 = 5
 const WIN_CMD_MAXIMIZE: I32 = 6
 const WIN_CMD_FULLSCREEN: I32 = 7
 
-fun PlatformWindowControl(window: ?*ffi.CVoid, cmd: I32, title: String, width: I64, height: I64, flag: Bool) -> Unit ! err.GroveError {
+fun PlatformWindowControl(
+	window: ?*ffi.CVoid,
+	cmd: I32,
+	title: String,
+	width: I64,
+	height: I64,
+	flag: Bool,
+) -> Unit ! err.GroveError {
 	let win = match window {
 		.Some(w) => w
 		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.macos.window", "window handle is not open"))
@@ -151,7 +158,11 @@ fun PlatformSetTrayBadge(count: I64) -> Unit ! err.GroveError {
 		.Some(d) => d
 		.None => return .Err(err.GroveError.New(.Unsupported, "webview.macos.badge", "NSApp dockTile is unavailable"))
 	}
-	let label: ?*ffi.CVoid = if count > 0 { MakeNSString(api, count.ToString()) } else { .None }
+	let label: ?*ffi.CVoid = if count > 0 {
+		MakeNSString(api, count.ToString())
+	} else {
+		.None
+	}
 	// SAFETY: Sets or clears the Dock tile badge label (`nil` clears the badge).
 	unsafe {
 		msgVoid1.Call(dockTile, selSetBadge, label)

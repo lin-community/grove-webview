@@ -1,6 +1,6 @@
 # grove-webview
 
-面向 [`grove.webview`](https://github.com/lin-community/grove) 的轻量级跨平台原生 WebView **FFI 插件**，基于 [`dynload`](https://github.com/lin-community/dynload) 与 `std.ffi` 实现，适用于 [Lin](https://github.com/linlang-dev/lin)（`>= 0.21.0`）。
+面向 [`grove.webview`](https://github.com/lin-community/grove) 的轻量级跨平台原生 WebView **FFI 插件**，基于 [`dynload`](https://github.com/lin-community/dynload) 与 `std.ffi` 实现，适用于 [Lin](https://github.com/linlang-dev/lin)（`>= 0.22.0`）。
 
 > **说明：** 本包是 **FFI 插件**（非 `[pure]`）。桌面壳的纯 Lin 核心逻辑——命令路由、默认拒绝（fail-closed）能力白名单、256-bit 启动令牌校验、IPC 分发以及无头 Mock 测试——全部保留在 `grove.webview` 中。
 
@@ -29,8 +29,8 @@
 
 ```toml
 [dependencies]
-"lin-community/grove" = ">=0.5.1"
-grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.4.0" }
+"lin-community/grove" = { version = ">=0.7.0", features = ["webview"] }
+grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.5.0" }
 ```
 
 ```lin

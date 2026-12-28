@@ -5,7 +5,7 @@
 import core.ffi
 import dynload
 import grove.err
-import std.alloc
+import core.alloc
 
 // NSApplicationActivationPolicyRegular = 0
 const NS_APP_POLICY_REGULAR: I64 = 0
@@ -47,7 +47,7 @@ let gMacRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
 let gMacRegSlot: Channel[dynload.SafeRegistry[ObjcApi]] = Channel[dynload.SafeRegistry[ObjcApi]].New(1)
 
 fun GetMacRegistry() -> dynload.SafeRegistry[ObjcApi] {
-	gMacRegLock.With(() => {
+	gMacRegLock.With { =>
 		match gMacRegSlot.TryRecv() {
 			.Ok(reg) => {
 				_ = gMacRegSlot.TrySend(reg)
@@ -59,19 +59,19 @@ fun GetMacRegistry() -> dynload.SafeRegistry[ObjcApi] {
 				reg
 			}
 		}
-	})
+	}
 }
 
 fun LookupObjcClass(getClassSym: dynload.DynSymbol, name: String) -> ?*ffi.CVoid {
 	let getClassFn = getClassSym.AsFunc[(*U8) -> ?*ffi.CVoid]()
 	// SAFETY: Objective-C runtime symbol resolved via dynload; receiver/selector pointers are live and match the C-ABI objc_msgSend signature.
-	WithCStringPtr(name, (cname) => unsafe { getClassFn.Call(cname) })
+	WithCStringPtr(name, cname => unsafe { getClassFn.Call(cname) })
 }
 
 fun RegisterObjcSel(selSym: dynload.DynSymbol, name: String) -> ?*ffi.CVoid {
 	let selFn = selSym.AsFunc[(*U8) -> ?*ffi.CVoid]()
 	// SAFETY: Objective-C runtime symbol resolved via dynload; receiver/selector pointers are live and match the C-ABI objc_msgSend signature.
-	WithCStringPtr(name, (cname) => unsafe { selFn.Call(cname) })
+	WithCStringPtr(name, cname => unsafe { selFn.Call(cname) })
 }
 
 fun MakeNSString(api: ObjcApi, text: String) -> ?*ffi.CVoid {
@@ -85,7 +85,7 @@ fun MakeNSString(api: ObjcApi, text: String) -> ?*ffi.CVoid {
 	}
 	let msg = api.objcMsgSend.AsFunc[(*ffi.CVoid, *ffi.CVoid, *U8) -> ?*ffi.CVoid]()
 	// SAFETY: Objective-C runtime symbol resolved via dynload; receiver/selector pointers are live and match the C-ABI objc_msgSend signature.
-	WithCStringPtr(text, (ctext) => unsafe { msg.Call(cls, sel, ctext) })
+	WithCStringPtr(text, ctext => unsafe { msg.Call(cls, sel, ctext) })
 }
 
 fun IsOnMacMainThread(api: ObjcApi) -> Bool {
@@ -201,8 +201,14 @@ fun ResolveMacApi(handle: dynload.DynHandle, path: String) -> ObjcApi ! dynload.
 	let getClassSym = try dynload.Sym(handle, "objc_getClass")
 	let selSym = try dynload.Sym(handle, "sel_registerName")
 	let msgSym = try dynload.Sym(handle, "objc_msgSend")
-	let webkitCandidates: List[String] = ["/System/Library/Frameworks/WebKit.framework/WebKit", "WebKit.framework/WebKit"]
-	let appkitCandidates: List[String] = ["/System/Library/Frameworks/AppKit.framework/AppKit", "AppKit.framework/AppKit"]
+	let webkitCandidates: List[String] = [
+		"/System/Library/Frameworks/WebKit.framework/WebKit",
+		"WebKit.framework/WebKit",
+	]
+	let appkitCandidates: List[String] = [
+		"/System/Library/Frameworks/AppKit.framework/AppKit",
+		"AppKit.framework/AppKit",
+	]
 	var appkitLoaded = false
 	var i: I64 = 0
 	for i < appkitCandidates.Len() {
@@ -384,7 +390,9 @@ fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveErro
 }
 
 fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
-	if window == .None && webView == .None { return }
+	if window == .None && webView == .None {
+		return
+	}
 	let api = match GetMacRegistry().Current() {
 		.Some(a) => a
 		.None => return
@@ -419,7 +427,11 @@ fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
 				let dispatchFn = dispatchSym.AsFunc[(*ffi.CVoid, *ffi.CVoid, ffi.CFunc[(?*ffi.CVoid) -> Unit]) -> Unit]()
 				// SAFETY: Objective-C runtime symbol resolved via dynload; receiver/selector pointers are live and match the C-ABI objc_msgSend signature.
 				unsafe {
-					dispatchFn.Call(mainQ, taskPtr as *ffi.CVoid, ffi.CFunc[(?*ffi.CVoid) -> Unit].Of(MacCloseDispatchCallback))
+					dispatchFn.Call(
+						mainQ,
+						taskPtr as *ffi.CVoid,
+						ffi.CFunc[(?*ffi.CVoid) -> Unit].Of(MacCloseDispatchCallback),
+					)
 				}
 				return
 			}

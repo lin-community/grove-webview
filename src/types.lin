@@ -4,7 +4,7 @@
 import dynload
 import grove.err
 import grove.webview
-import std.alloc
+import core.alloc
 import std.ffi as sffi
 
 /// Package version.
@@ -97,7 +97,11 @@ pub fun DefaultLibraryCandidatesForOs(osName: String) -> List[String] {
 
 /// Resolves ordered native WebView library candidates for the current host via `dynload.ResolveCandidates`.
 pub fun ResolveWebViewCandidates(cfg: WebViewConfig) -> List[String] {
-	dynload.ResolveCandidates(cfg.explicitLibraryPath, ENV_WEBVIEW_LIB, DefaultLibraryCandidatesForOs(dynload.HostOsName()))
+	dynload.ResolveCandidates(
+		cfg.explicitLibraryPath,
+		ENV_WEBVIEW_LIB,
+		DefaultLibraryCandidatesForOs(dynload.HostOsName()),
+	)
 }
 
 /// Resolves ordered native WebView library candidates for an explicit OS identifier via `dynload.ResolveCandidates`.
@@ -110,7 +114,9 @@ pub fun ContainsNulByte(s: String) -> Bool {
 	let bs = s.Bytes()
 	var i: I64 = 0
 	for i < bs.Len() {
-		if bs[i] == 0u8 { return true }
+		if bs[i] == 0u8 {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -120,7 +126,12 @@ pub fun ContainsNulByte(s: String) -> Bool {
 ///
 /// Rejects embedded NUL bytes and inputs exceeding `maxBytes`. When `rejectControls` is `true`,
 /// also rejects ASCII control bytes (`< 0x20` and `0x7F`) such as CRLF.
-pub fun ValidateCStringField(fieldName: String, value: String, maxBytes: I64, rejectControls: Bool) -> Unit ! err.GroveError {
+pub fun ValidateCStringField(
+	fieldName: String,
+	value: String,
+	maxBytes: I64,
+	rejectControls: Bool,
+) -> Unit ! err.GroveError {
 	let bs = value.Bytes()
 	if bs.Len() > maxBytes {
 		return .Err(err.GroveError.New(.LimitExceeded, "webview.validate", fieldName + " exceeds maximum length"))
@@ -165,7 +176,9 @@ pub fun EscapeJsEvalPayload(script: String) -> String ! err.GroveError {
 		}
 		i += 1
 	}
-	if !needsEscape { return .Ok(script) }
+	if !needsEscape {
+		return .Ok(script)
+	}
 	let out = List[U8].WithCapacity(n + 16)
 	i = 0
 	for i < n {
@@ -208,7 +221,7 @@ pub fun EscapeJsEvalPayload(script: String) -> String ! err.GroveError {
 		} else if b < 0x20u8 || b == 0x7Fu8 {
 			out.Push(b'\\')
 			out.Push(b'x')
-			out.Push(HEX_DIGITS[(b >> 4 & 0x0Fu8) as I64])
+			out.Push(HEX_DIGITS[((b >> 4) & 0x0Fu8) as I64])
 			out.Push(HEX_DIGITS[(b & 0x0Fu8) as I64])
 		} else {
 			out.Push(b)
@@ -219,11 +232,19 @@ pub fun EscapeJsEvalPayload(script: String) -> String ! err.GroveError {
 }
 
 /// Validates launch URL, window options, and config into normalized backend initialization args.
-pub fun BuildWindowInitArgs(url: String, opts: webview.WindowOptions, cfg: WebViewConfig) -> WindowInitArgs ! err.GroveError {
+pub fun BuildWindowInitArgs(
+	url: String,
+	opts: webview.WindowOptions,
+	cfg: WebViewConfig,
+) -> WindowInitArgs ! err.GroveError {
 	try ValidateLaunchUrlWithScheme(url, cfg.allowHttpsRemote, cfg.useNativeScheme)
 	try ValidateCStringField("title", opts.title, MAX_TITLE_BYTES, false)
 	try ValidateCStringField("userAgent", cfg.userAgent, MAX_USER_AGENT_BYTES, true)
-	let bgHex = if opts.backgroundColorHex.Len() > 0 { opts.backgroundColorHex } else { cfg.backgroundColorHex }
+	let bgHex = if opts.backgroundColorHex.Len() > 0 {
+		opts.backgroundColorHex
+	} else {
+		cfg.backgroundColorHex
+	}
 	try ValidateBackgroundColorHex(bgHex)
 	if ContainsNulByte(opts.preloadScript) {
 		return .Err(err.GroveError.New(.InvalidInput, "webview.open", "preloadScript must not contain NUL bytes"))
@@ -304,11 +325,9 @@ def DriverLock {
 		DriverLock{ dummy: false }
 	}
 
-	fun Lock(self) {
-	}
+	fun Lock(self) {}
 
-	fun Unlock(self) {
-	}
+	fun Unlock(self) {}
 }
 
 // --- Native C-String Helper ---
@@ -331,7 +350,7 @@ fun WithCStringCode(s: String, op: (*U8) -> I32) -> I32 {
 		// and remains live for the synchronous duration of `op`.
 		return unsafe { op(buf.AsPtr()) }
 	}
-	gCStringFallbackLock.With(() => {
+	gCStringFallbackLock.With { =>
 		match sffi.ToCString(s) {
 			.Some(p) => {
 				defer {
@@ -342,7 +361,7 @@ fun WithCStringCode(s: String, op: (*U8) -> I32) -> I32 {
 			}
 			.None => -1
 		}
-	})
+	}
 }
 
 /// Executes `op` with a NUL-terminated copy of `s`, returning `.None` if allocation fails.
@@ -360,7 +379,7 @@ fun WithCStringPtr(s: String, op: (*U8) -> ?*ffi.CVoid) -> ?*ffi.CVoid {
 		// and remains live for the synchronous duration of `op`.
 		return unsafe { op(buf.AsPtr()) }
 	}
-	gCStringFallbackLock.With(() => {
+	gCStringFallbackLock.With { =>
 		match sffi.ToCString(s) {
 			.Some(p) => {
 				defer {
@@ -371,5 +390,5 @@ fun WithCStringPtr(s: String, op: (*U8) -> ?*ffi.CVoid) -> ?*ffi.CVoid {
 			}
 			.None => .None
 		}
-	})
+	}
 }
