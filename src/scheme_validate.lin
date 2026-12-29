@@ -396,12 +396,16 @@ pub fun ValidateBackgroundColorHex(hex: String) -> Unit ! err.GroveError {
 	.Ok(.())
 }
 
-/// Validates a window identifier (`1..64` ASCII `[A-Za-z0-9._-]`).
+/// Validates a window identifier (`1..64` ASCII `[A-Za-z0-9._-]`, no `..`, no leading/trailing `.`).
 pub fun ValidateWindowId(id: String) -> Unit ! err.GroveError {
 	let n = id.Len()
 	if n == 0 || n > 64 {
 		return .Err(err.GroveError.New(.InvalidInput, "webview.window_id", "windowId must be 1..64 bytes"))
 	}
+	if id.ByteAt(0) == b'.' || id.ByteAt(n - 1) == b'.' {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.window_id", "windowId must not start or end with '.'"))
+	}
+	var prevDot = false
 	var i: I64 = 0
 	for i < n {
 		let b = id.ByteAt(i)
@@ -409,6 +413,14 @@ pub fun ValidateWindowId(id: String) -> Unit ! err.GroveError {
 			b == b'_' || b == b'-' || b == b'.'
 		if !ok {
 			return .Err(err.GroveError.New(.InvalidInput, "webview.window_id", "invalid character in windowId"))
+		}
+		if b == b'.' {
+			if prevDot {
+				return .Err(err.GroveError.New(.InvalidInput, "webview.window_id", "windowId must not contain '..'"))
+			}
+			prevDot = true
+		} else {
+			prevDot = false
 		}
 		i += 1
 	}

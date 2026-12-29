@@ -1,0 +1,201 @@
+//! Security regression tests for `unix_lock.lin`:
+//! - Strict `[a-zA-Z0-9_-]` sanitization & traversal rejection (direct + via driver)
+//! - Private per-UID lock directory (no hardcoded `/tmp/grove-webview-<appId>.lock`)
+//! - Symlink refusal (fail-closed without touching symlink target)
+//! - Multi-goroutine creation + contention race (exact single winner)
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.IS_UNIX)
+
+import dynload
+import std.fs
+import std.testing
+import std.time
+
+fun IsStrictLockStem(s: String) -> Bool {
+	if s.Len() == 0 {
+		return false
+	}
+	var i: I64 = 0
+	for i < s.Len() {
+		let b = s.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'_' || b == b'-'
+		if !ok {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Test
+fun TestUnixLockSanitizationAndTraversalRejection(t: ^testing.Test) {
+	// Malicious / traversal / control / dot-escape appIds must be rejected directly by unix_lock.
+	let malicious: List[String] = [
+		"", ".", "..", "../etc/passwd", "../../tmp/pwn", "foo..bar", ".leading", "trailing.",
+		"foo/bar", "foo\\bar", "bad id", "$(id)", "a".Repeat(65), StringWithNul("app", "id"),
+	]
+	for bad in malicious {
+		match SanitizeUnixLockAppId(bad) {
+			.Ok(_) => t.Fail("SanitizeUnixLockAppId must reject: " + bad)
+			.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+		}
+		match AcquireUnixSingleInstanceLock(bad) {
+			.Ok(tok) => {
+				ReleaseUnixSingleInstanceLock(tok.fd)
+				t.Fail("AcquireUnixSingleInstanceLock must reject: " + bad)
+			}
+			.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+		}
+	}
+
+	// Valid appIds sanitize injectively to strictly [a-zA-Z0-9_-].
+	let sDot = t.AssertOk(SanitizeUnixLockAppId("com.example.desk"))
+	let sUnder = t.AssertOk(SanitizeUnixLockAppId("com_example_desk"))
+	let sDash = t.AssertOk(SanitizeUnixLockAppId("my-app-123"))
+	t.Assert(IsStrictLockStem(sDot), "dot appId sanitized stem must be strictly [a-zA-Z0-9_-]")
+	t.Assert(IsStrictLockStem(sUnder), "underscore appId sanitized stem must be strictly [a-zA-Z0-9_-]")
+	t.Assert(IsStrictLockStem(sDash), "dash appId sanitized stem must be strictly [a-zA-Z0-9_-]")
+	t.Assert(sDot != sUnder, "dots and underscores must not collide after sanitization")
+}
+
+@Test
+fun TestUnixLockPrivateDirAndSymlinkRefusal(t: ^testing.Test) {
+	let api = t.AssertOk(LoadUnixLockApi())
+	let appId = "grove-sec-sym-" + time.NowNanos().ToString()
+	let resolved = t.AssertOk(ResolveUnixLockPath(api, appId))
+	let lockDir = resolved.0
+	let lockPath = resolved.1
+
+	// Must live in a private per-UID subdirectory, never directly in `/tmp/grove-webview-<id>.lock`.
+	t.Assert(lockDir.Contains("grove-webview-locks-"), "lock dir must be per-UID private dir")
+	t.Assert(lockPath.StartsWith(lockDir + "/grove-webview-"), "lock path must stay inside lock dir")
+	t.Assert(lockPath.EndsWith(".lock"), "lock path must end with .lock")
+
+	// Pre-place a symlink at `lockPath` pointing to a decoy file and verify Acquire fails closed.
+	let decoyPath = lockDir + "/decoy-" + time.NowNanos().ToString() + ".txt"
+	t.AssertOk(fs.WriteText(decoyPath, "untouched"))
+	defer {
+		_ = fs.Remove(lockPath)
+		_ = fs.Remove(decoyPath)
+	}
+
+	let cands: List[String] = if BuildTarget.OS == .MacOS {
+		["/usr/lib/libSystem.B.dylib", "libSystem.B.dylib"]
+	} else {
+		["libc.so.6", "libc.so"]
+	}
+	var symlinkCreated = false
+	for cand in cands {
+		match dynload.Open(cand) {
+			.Ok(h) => {
+				match dynload.Sym(h, "symlink") {
+					.Ok(sym) => {
+						let symlinkFn = sym.AsFunc[(*U8, *U8) -> I32]()
+						let rc = WithCStringCode(decoyPath) { ctarget =>
+							WithCStringCode(lockPath) { clink =>
+								unsafe {
+									symlinkFn.Call(ctarget, clink)
+								}
+							}
+						}
+						if rc == 0 {
+							symlinkCreated = true
+						}
+					}
+					.Err(_) => {}
+				}
+				_ = dynload.Close(h)
+				if symlinkCreated {
+					break
+				}
+			}
+			.Err(_) => {}
+		}
+	}
+	t.Assert(symlinkCreated, "failed to create test symlink for security verification")
+
+	match AcquireUnixSingleInstanceLock(appId) {
+		.Ok(tok) => {
+			ReleaseUnixSingleInstanceLock(tok.fd)
+			t.Fail("AcquireUnixSingleInstanceLock must refuse pre-placed symlink")
+		}
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+	let decoyAfter = t.AssertOk(fs.ReadText(decoyPath))
+	t.Equal(decoyAfter, "untouched")
+}
+
+@Test
+@When(BuildTarget.HAS_THREADS)
+fun TestUnixLockAtomicCreationAndContentionRace(t: ^testing.Test) {
+	let api = t.AssertOk(LoadUnixLockApi())
+	let appId = "grove-sec-race-" + time.NowNanos().ToString()
+	let resolved = t.AssertOk(ResolveUnixLockPath(api, appId))
+	let lockPath = resolved.1
+	defer {
+		_ = fs.Remove(lockPath)
+	}
+
+	// 8 concurrent contenders racing to create and lock the exact same brand-new appId.
+	let startGate = Channel[Bool].New(8)
+	let holdGate = Channel[Bool].New(1)
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 8 {
+		let tk = spawn {
+			_ = <-startGate
+			match AcquireUnixSingleInstanceLock(appId) {
+				.Ok(tok) => {
+					// Hold the lock until all contenders finish racing, then release cleanly.
+					_ = <-holdGate
+					ReleaseUnixSingleInstanceLock(tok.fd)
+					1
+				}
+				.Err(e) => {
+					if e.KindName() == "LimitExceeded" {
+						0
+					} else {
+						-1
+					}
+				}
+			}
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+
+	// Release all 8 contenders simultaneously.
+	w = 0
+	for w < 8 {
+		_ = startGate <- true
+		w += 1
+	}
+
+	// Wait briefly for contenders to race, then release the single winner.
+	time.SleepMillis(30)
+	_ = holdGate.TrySend(true)
+
+	var winners: I64 = 0
+	var losers: I64 = 0
+	var errors: I64 = 0
+	w = 0
+	for w < 8 {
+		let r = tasks[w].Join()
+		if r == 1 {
+			winners += 1
+		} else if r == 0 {
+			losers += 1
+		} else {
+			errors += 1
+		}
+		w += 1
+	}
+	t.Equal(errors, 0, "no contender may fail with unexpected error during atomic creation race")
+	t.Equal(winners, 1, "exactly one contender must acquire the single-instance lock")
+	t.Equal(losers, 7, "all other 7 contenders must receive LimitExceeded")
+
+	// After the winner releases, a fresh acquisition must succeed.
+	let after = t.AssertOk(AcquireUnixSingleInstanceLock(appId))
+	ReleaseUnixSingleInstanceLock(after.fd)
+}

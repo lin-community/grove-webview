@@ -1,13 +1,22 @@
-//! POSIX single-instance advisory lock (`open` + `flock` + `close`) via `dynload`.
+//! POSIX single-instance advisory lock (`mkstemp` + atomic `link` + `open(O_NOFOLLOW)` + `flock`)
+//! via `dynload`.
 //!
-//! Uses non-variadic `open(path, oflag)` (never `O_CREAT`) with a fallback `fopen("ab")` +
-//! `fclose` creation step so the call ABI is 100% safe on ARM64 macOS as well as Linux.
+//! Security properties:
+//! - Strictly validates and sanitizes `appId` into an injective `[a-zA-Z0-9_-]` filename stem
+//!   (blocks `/`, `\`, `..`, NUL, and control characters even if called directly).
+//! - Places lock files inside a private `0700` per-UID directory under `$XDG_RUNTIME_DIR` or
+//!   `std.os.TempDir()` (never world-writable `/tmp/grove-webview-<appId>.lock`).
+//! - Creates lock files via `mkstemp` (`O_CREAT|O_EXCL`, mode `0600`) + atomic `link` + `unlink`
+//!   and opens with `O_RDWR | O_CLOEXEC | O_NOFOLLOW` so symlinks and mode/TOCTOU races are
+//!   rejected fail-closed while keeping every FFI call non-variadic (100% ARM64 macOS ABI safe).
 
 @file:When(BuildTarget.IS_UNIX)
 
 import core.ffi
 import dynload
 import grove.err
+import std.fs
+import std.os
 
 @When(BuildTarget.OS == .MacOS || BuildTarget.OS == .FreeBSD)
 const UNIX_O_CLOEXEC: I32 = 0x01000000
@@ -15,18 +24,32 @@ const UNIX_O_CLOEXEC: I32 = 0x01000000
 @When(BuildTarget.OS != .MacOS && BuildTarget.OS != .FreeBSD)
 const UNIX_O_CLOEXEC: I32 = 0x00080000
 
+@When(BuildTarget.OS == .MacOS || BuildTarget.OS == .FreeBSD)
+const UNIX_O_NOFOLLOW: I32 = 0x00000100
+
+@When(BuildTarget.OS != .MacOS && BuildTarget.OS != .FreeBSD && BuildTarget.ARCH == .AArch64)
+const UNIX_O_NOFOLLOW: I32 = 0x00010000
+
+@When(BuildTarget.OS != .MacOS && BuildTarget.OS != .FreeBSD && BuildTarget.ARCH != .AArch64)
+const UNIX_O_NOFOLLOW: I32 = 0x00020000
+
 const UNIX_O_RDWR: I32 = 2
 const UNIX_LOCK_EX: I32 = 2
 const UNIX_LOCK_NB: I32 = 4
 const UNIX_LOCK_MODE_0600: U32 = 0x180u32
+const UNIX_DIR_MODE_0700: U32 = 0x1C0u32
 
 struct UnixLockApi {
 	openSym: dynload.DynSymbol
 	flockSym: dynload.DynSymbol
 	closeSym: dynload.DynSymbol
-	fopenSym: ?dynload.DynSymbol
-	fcloseSym: ?dynload.DynSymbol
+	mkstempSym: dynload.DynSymbol
+	linkSym: dynload.DynSymbol
+	unlinkSym: dynload.DynSymbol
+	mkdirSym: dynload.DynSymbol
+	getuidSym: dynload.DynSymbol
 	fchmodSym: ?dynload.DynSymbol
+	chmodSym: ?dynload.DynSymbol
 }
 
 let gUnixLockRegLock: dynload.LoaderLock = dynload.LoaderLock.New()
@@ -60,16 +83,24 @@ fun ResolveUnixLockApi(handle: dynload.DynHandle, path: String) -> UnixLockApi !
 	let openSym = try dynload.Sym(handle, "open")
 	let flockSym = try dynload.Sym(handle, "flock")
 	let closeSym = try dynload.Sym(handle, "close")
-	let fopenSym = OptSymUnixLock(handle, "fopen")
-	let fcloseSym = OptSymUnixLock(handle, "fclose")
+	let mkstempSym = try dynload.Sym(handle, "mkstemp")
+	let linkSym = try dynload.Sym(handle, "link")
+	let unlinkSym = try dynload.Sym(handle, "unlink")
+	let mkdirSym = try dynload.Sym(handle, "mkdir")
+	let getuidSym = try dynload.Sym(handle, "getuid")
 	let fchmodSym = OptSymUnixLock(handle, "fchmod")
+	let chmodSym = OptSymUnixLock(handle, "chmod")
 	.Ok(UnixLockApi{
 		openSym: openSym
 		flockSym: flockSym
 		closeSym: closeSym
-		fopenSym: fopenSym
-		fcloseSym: fcloseSym
+		mkstempSym: mkstempSym
+		linkSym: linkSym
+		unlinkSym: unlinkSym
+		mkdirSym: mkdirSym
+		getuidSym: getuidSym
 		fchmodSym: fchmodSym
+		chmodSym: chmodSym
 	})
 }
 
@@ -88,30 +119,179 @@ fun LoadUnixLockApi() -> UnixLockApi ! dynload.DynError {
 	}
 }
 
-fun EnsureUnixLockFileExists(api: UnixLockApi, lockPath: String) {
-	let fopenSym = match api.fopenSym {
-		.Some(s) => s
-		.None => return
+/// Strictly validates `appId` (1..64 ASCII `[a-zA-Z0-9._-]`, no `..`, no leading/trailing `.`)
+/// and encodes it injectively to `[a-zA-Z0-9_-]` so it can never escape the lock directory.
+fun SanitizeUnixLockAppId(appId: String) -> String ! err.GroveError {
+	let n = appId.Len()
+	if n == 0 || n > 64 {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.single_instance", "appId must be 1..64 bytes"))
 	}
-	let fcloseSym = match api.fcloseSym {
-		.Some(s) => s
-		.None => return
+	if appId.ByteAt(0) == b'.' || appId.ByteAt(n - 1) == b'.' {
+		return .Err(err.GroveError.New(.InvalidInput, "webview.single_instance", "appId must not start or end with '.'"))
 	}
-	let fopenFn = fopenSym.AsFunc[(*U8, *U8) -> ?*ffi.CVoid]()
-	let fcloseFn = fcloseSym.AsFunc[(*ffi.CVoid) -> I32]()
-	_ = WithCStringCode(lockPath) { cpath =>
-		_ = WithCStringCode("ab") { cmode =>
-			if let .Some(fp) = unsafe {
-				// SAFETY: `fopen` and `fclose` are resolved from libc via dynload; `cpath` and `cmode` are live NUL-terminated C strings.
-				fopenFn.Call(cpath, cmode)
-			} {
-				// SAFETY: `fp` was returned non-null by `fopen` and is closed exactly once here.
-				_ = unsafe { fcloseFn.Call(fp) }
+	let sb = StringBuilder.WithCapacity(n * 2)
+	var prevDot = false
+	var i: I64 = 0
+	for i < n {
+		let b = appId.ByteAt(i)
+		let isAlnum = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+		if isAlnum || b == b'-' {
+			sb.AppendByte(b)
+			prevDot = false
+		} else if b == b'_' {
+			// Escape '_' -> '__' so '.' -> '_d_' remains 100% injective in [a-zA-Z0-9_-].
+			sb.Append("__")
+			prevDot = false
+		} else if b == b'.' {
+			if prevDot {
+				return .Err(err.GroveError.New(.InvalidInput, "webview.single_instance", "appId must not contain '..'"))
 			}
-			0
+			sb.Append("_d_")
+			prevDot = true
+		} else {
+			return .Err(err.GroveError.New(.InvalidInput, "webview.single_instance", "appId contains disallowed character"))
 		}
-		0
+		i += 1
 	}
+	.Ok(sb.Build())
+}
+
+fun TrimTrailingSlash(p: String) -> String {
+	var end = p.Len()
+	for end > 1 && p.ByteAt(end - 1) == b'/' {
+		end -= 1
+	}
+	if end == p.Len() { p } else { p.Slice(0, end) }
+}
+
+fun IsSafeBaseDir(dir: String) -> Bool {
+	let n = dir.Len()
+	if n == 0 || dir.ByteAt(0) != b'/' {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		if dir.ByteAt(i) == 0u8 {
+			return false
+		}
+		i += 1
+	}
+	if dir.Contains("..") {
+		return false
+	}
+	match fs.Lstat(dir) {
+		.Ok(meta) => meta.isDir && !meta.isSymlink
+		.Err(_) => false
+	}
+}
+
+fun ResolveSafeUnixBaseDir() -> String ! err.GroveError {
+	if let .Some(xdg) = os.LookupEnv("XDG_RUNTIME_DIR") {
+		let trimmed = TrimTrailingSlash(xdg)
+		if IsSafeBaseDir(trimmed) {
+			return .Ok(trimmed)
+		}
+	}
+	let tmp = TrimTrailingSlash(os.TempDir())
+	if IsSafeBaseDir(tmp) {
+		return .Ok(tmp)
+	}
+	.Err(err.GroveError.New(.Unsupported, "webview.single_instance", "no safe runtime or temporary directory available"))
+}
+
+fun EnsurePrivateUnixLockDir(api: UnixLockApi) -> String ! err.GroveError {
+	let base = try ResolveSafeUnixBaseDir()
+	let getuidFn = api.getuidSym.AsFunc[() -> U32]()
+	// SAFETY: `getuid` takes no arguments and returns the real user ID.
+	let uid = unsafe { getuidFn.Call() }
+	let lockDir = base + "/grove-webview-locks-" + (uid as I64).ToString()
+
+	let mkdirFn = api.mkdirSym.AsFunc[(*U8, U32) -> I32]()
+	_ = WithCStringCode(lockDir) { cdir =>
+		unsafe {
+			mkdirFn.Call(cdir, UNIX_DIR_MODE_0700)
+		}
+	}
+	match fs.Lstat(lockDir) {
+		.Ok(meta) => {
+			if !meta.isDir || meta.isSymlink {
+				return .Err(err.GroveError.New(
+					.InvalidInput,
+					"webview.single_instance",
+					"refusing to use non-directory or symlinked lock directory",
+				))
+			}
+		}
+		.Err(_) => {
+			return .Err(err.GroveError.New(
+				.Unsupported,
+				"webview.single_instance",
+				"failed to create private single-instance lock directory",
+			))
+		}
+	}
+	if let .Some(chmodSym) = api.chmodSym {
+		let chmodFn = chmodSym.AsFunc[(*U8, U32) -> I32]()
+		_ = WithCStringCode(lockDir) { cdir =>
+			unsafe {
+				chmodFn.Call(cdir, UNIX_DIR_MODE_0700)
+			}
+		}
+	}
+	.Ok(lockDir)
+}
+
+fun ResolveUnixLockPath(api: UnixLockApi, appId: String) -> struct(String, String) ! err.GroveError {
+	let safeId = try SanitizeUnixLockAppId(appId)
+	let lockDir = try EnsurePrivateUnixLockDir(api)
+	let lockPath = lockDir + "/grove-webview-" + safeId + ".lock"
+	.Ok(.(lockDir, lockPath))
+}
+
+/// Atomically creates `lockPath` with `0600` permissions via `mkstemp` (`O_CREAT|O_EXCL`) +
+/// `link` (atomic no-overwrite, never follows symlinks) + `unlink`.
+fun CreateUnixLockFileAtomic(api: UnixLockApi, lockDir: String, lockPath: String) -> Unit ! err.GroveError {
+	let tmpl = lockDir + "/.grove-lock-tmp-XXXXXX"
+	let buf = List[U8].WithCapacity(tmpl.Len() + 1)
+	buf.AppendSlice(tmpl.Bytes())
+	buf.Push(0u8)
+
+	let mkstempFn = api.mkstempSym.AsFunc[(*U8) -> I32]()
+	let closeFn = api.closeSym.AsFunc[(I32) -> I32]()
+	let linkFn = api.linkSym.AsFunc[(*U8, *U8) -> I32]()
+	let unlinkFn = api.unlinkSym.AsFunc[(*U8) -> I32]()
+
+	var createdFd: I32 = -1
+	fixed (buf) {
+		// SAFETY: `buf` is pinned, writable, NUL-terminated, and ends with "XXXXXX" for `mkstemp`.
+		let tmplPtr = unsafe { buf.AsPtr() }
+		createdFd = unsafe { mkstempFn.Call(tmplPtr) }
+		if createdFd < 0 {
+			return .Err(err.GroveError.New(
+				.Unsupported,
+				"webview.single_instance",
+				"failed to create atomic single-instance lock file",
+			))
+		}
+		if let .Some(fchmodSym) = api.fchmodSym {
+			let fchmodFn = fchmodSym.AsFunc[(I32, U32) -> I32]()
+			// SAFETY: `createdFd` is an open file descriptor just created by `mkstemp`.
+			_ = unsafe { fchmodFn.Call(createdFd, UNIX_LOCK_MODE_0600) }
+		}
+		// SAFETY: `createdFd` is closed exactly once before linking.
+		_ = unsafe { closeFn.Call(createdFd) }
+
+		// Publish atomically; `link` fails with EEXIST if another contender or symlink exists.
+		_ = WithCStringCode(lockPath) { cLockPath =>
+			unsafe {
+				linkFn.Call(tmplPtr, cLockPath)
+			}
+		}
+		// Always unlink the temporary hardlink regardless of whether `link` won the race.
+		// SAFETY: `tmplPtr` is still the live NUL-terminated path created by `mkstemp`.
+		_ = unsafe { unlinkFn.Call(tmplPtr) }
+	}
+	.Ok(.())
 }
 
 fun AcquireUnixSingleInstanceLock(appId: String) -> SingleInstanceToken ! err.GroveError {
@@ -119,11 +299,28 @@ fun AcquireUnixSingleInstanceLock(appId: String) -> SingleInstanceToken ! err.Gr
 		.Ok(a) => a
 		.Err(e) => return .Err(MapDynError("webview.single_instance", e))
 	}
-	let lockPath = "/tmp/grove-webview-" + appId + ".lock"
+	let resolved = try ResolveUnixLockPath(api, appId)
+	let lockDir = resolved.0
+	let lockPath = resolved.1
+
+	// Fail closed immediately if a symlink or directory sits at `lockPath`.
+	match fs.Lstat(lockPath) {
+		.Ok(meta) => {
+			if meta.isSymlink || !meta.isFile {
+				return .Err(err.GroveError.New(
+					.InvalidInput,
+					"webview.single_instance",
+					"refusing to open non-regular or symlinked lock path",
+				))
+			}
+		}
+		.Err(_) => {}
+	}
+
 	let openFn = api.openSym.AsFunc[(*U8, I32) -> I32]()
 	let flockFn = api.flockSym.AsFunc[(I32, I32) -> I32]()
 	let closeFn = api.closeSym.AsFunc[(I32) -> I32]()
-	let flags = UNIX_O_RDWR | UNIX_O_CLOEXEC
+	let flags = UNIX_O_RDWR | UNIX_O_CLOEXEC | UNIX_O_NOFOLLOW
 
 	var fd = WithCStringCode(lockPath) { cpath =>
 		unsafe {
@@ -131,7 +328,7 @@ fun AcquireUnixSingleInstanceLock(appId: String) -> SingleInstanceToken ! err.Gr
 		}
 	}
 	if fd < 0 {
-		EnsureUnixLockFileExists(api, lockPath)
+		try CreateUnixLockFileAtomic(api, lockDir, lockPath)
 		fd = WithCStringCode(lockPath) { cpath =>
 			unsafe {
 				openFn.Call(cpath, flags)
@@ -140,6 +337,22 @@ fun AcquireUnixSingleInstanceLock(appId: String) -> SingleInstanceToken ! err.Gr
 	}
 	if fd < 0 {
 		return .Err(err.GroveError.New(.Unsupported, "webview.single_instance", "failed to open single-instance lock file"))
+	}
+
+	// Re-verify non-symlink regular file before locking (defense-in-depth).
+	match fs.Lstat(lockPath) {
+		.Ok(meta) => {
+			if meta.isSymlink || !meta.isFile {
+				// SAFETY: `fd` is owned here and must be closed before failing.
+				_ = unsafe { closeFn.Call(fd) }
+				return .Err(err.GroveError.New(
+					.InvalidInput,
+					"webview.single_instance",
+					"refusing to lock non-regular or symlinked lock path",
+				))
+			}
+		}
+		.Err(_) => {}
 	}
 
 	// SAFETY: `fd` is a valid open file descriptor returned by `open`.
