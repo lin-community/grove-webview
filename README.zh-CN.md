@@ -1,12 +1,14 @@
 # grove-webview
 
-面向 [`grove.webview`](https://github.com/lin-community/grove) 的轻量级跨平台原生 WebView **FFI 插件**，基于 [`dynload`](https://github.com/lin-community/dynload) 与 `std.ffi` 实现，适用于 [Lin](https://github.com/linlang-dev/lin)（`>= 0.22.0`）。
+[English](README.md) | 简体中文
+
+面向 [`grove.webview`](https://github.com/lin-community/grove) 的轻量级跨平台原生 WebView **FFI 插件**，基于 [`dynload`](https://github.com/lin-community/dynload)（`>= 0.1.5`）、`core.alloc` 与 `std.ffi` 实现，适用于 [Lin](https://github.com/linlang-dev/lin)（`>= 0.22.0`）。
 
 > **说明：** 本包是 **FFI 插件**（非 `[pure]`）。桌面壳的纯 Lin 核心逻辑——命令路由、默认拒绝（fail-closed）能力白名单、256-bit 启动令牌校验、IPC 分发以及无头 Mock 测试——全部保留在 `grove.webview` 中。
 
 ## 特性
 
-- **三平台原生 WebView 动态探测与加载（复用 `dynload@0.1.2`）**：
+- **三平台原生 WebView 动态探测与加载（复用 `dynload@0.1.5`）**：
   - **Windows**：通过 `dynload.SafeRegistry` 动态加载 `WebView2Loader.dll`（`webview2`），内置最小 C-ABI COM 完成回调虚表（`IUnknown` + `ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler` + `ICoreWebView2CreateCoreWebView2ControllerCompletedHandler`）、UTF-16LE `LPCWSTR` 编码器、`SetWindowTextW` 中文标题修复、`AddScriptToExecuteOnDocumentCreated`（槽位 `27`）导航前主框架 Preload 注入、`ICoreWebView2Controller2::put_DefaultBackgroundColor`（槽位 `26`，`E_NOINTERFACE` 优雅降级）、`frameless`（`WS_POPUP`）、全部 7/7 窗口控制、`CreateMutexW` 单实例锁、Win32 STA 主事件循环（`GetMessageA`/`TranslateMessage`/`DispatchMessageA`）、`ExecuteScript` 与全失败路径逆序资源回收。
   - **macOS**：动态加载 `libobjc.A.dylib` 与 `AppKit.framework` / `WebKit.framework`（`wkwebview`，`NSApplication` + `NSWindow` + `WKWebView`），通过 `WKWebViewConfiguration` + `WKUserScript`（`AtDocumentStart`、`forMainFrameOnly: true`）在 `loadRequest:` 前完成真 Preload 注入，接通 `allowDevTools`（`developerExtrasEnabled`）、`frameless`（`NSWindowStyleMaskBorderless`）、`backgroundColorHex`（`setBackgroundColor:` + `drawsBackground = NO`）、`nextEventMatchingMask:` 主事件循环（含最小化/主动隐藏防误退保护）、Dock `setBadgeLabel:`、POSIX `open` + `flock` 单实例锁（`src/unix_lock.lin`）、全部 7/7 窗口控制、GCD 主队列派发与 `stopLoading` → `setContentView: nil` → `orderOut:` → `close` → `release` 确定性释放。
   - **Linux**：按顺序探测 `libwebkit2gtk-4.1.so.0` → `libwebkit2gtk-4.0.so.0` 与 `libgtk-3.so.0`（`webkit2gtk`），使用 `gtk_init_check`、`webkit_user_script_new`（`TOP_FRAME`、`AT_DOCUMENT_START`）在 `webkit_web_view_load_uri` 前完成真 Preload 注入、`gtk_window_set_decorated(0)` 实现 `frameless`、32B `GdkRgba` `webkit_web_view_set_background_color`、全部 7/7 窗口控制（活窗口 `gtk_window_resize`、`Hide`、`Minimize`、`Maximize`、`SetFullscreen`）、POSIX `open` + `flock` 单实例锁、`gtk_main()` 主事件循环与 `destroy` → 安全 `gtk_main_quit`、`g_idle_add` 派发及关闭时有限次排空待处理事件。

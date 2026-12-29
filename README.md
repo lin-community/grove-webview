@@ -1,6 +1,8 @@
 # grove-webview
 
-Thin cross-platform native WebView **FFI plugin** for [`grove.webview`](https://github.com/lin-community/grove) built on [`dynload`](https://github.com/lin-community/dynload) and `std.ffi` for [Lin](https://github.com/linlang-dev/lin) (`>= 0.22.0`).
+English | [简体中文](README.zh-CN.md)
+
+Thin cross-platform native WebView **FFI plugin** for [`grove.webview`](https://github.com/lin-community/grove) built on [`dynload`](https://github.com/lin-community/dynload) (`>= 0.1.5`), `core.alloc`, and `std.ffi` for [Lin](https://github.com/linlang-dev/lin) (`>= 0.22.0`).
 
 > **Note:** This package is an **FFI plugin** (not `[pure]`). All pure-Lin desktop shell logic — routing, fail-closed capability allowlists, 256-bit launch-token security, IPC dispatch, and headless mock testing — stays inside `grove.webview`.
 
