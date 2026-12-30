@@ -316,9 +316,9 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 		.None => return .Err(err.GroveError.New(.Internal, "webview.linux.open", "gtk_window_new returned null"))
 	}
 	let setTitleFn = api.gtkWindowSetTitle.AsFunc[(*ffi.CVoid, *U8) -> Unit]()
+	// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
 	_ = WithCStringCode(args.title) { ctitle =>
 		unsafe {
-			// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
 			setTitleFn.Call(window, ctitle)
 		}
 		0
@@ -354,9 +354,9 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	}
 	if let .Some(sigSym) = api.gSignalConnectData {
 		let sigFn = sigSym.AsFunc[(*ffi.CVoid, *U8, ffi.CFunc[(?*ffi.CVoid, ?*ffi.CVoid) -> Unit], ?*ffi.CVoid, ?*ffi.CVoid, U32) -> U64]()
+		// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
 		_ = WithCStringCode("destroy") { csig =>
 			_ = unsafe {
-				// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
 				sigFn.Call(
 					window,
 					csig,
@@ -398,9 +398,9 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 			if args.userAgent.Len() > 0 {
 				if let .Some(setUaSym) = api.webkitSettingsSetUserAgent {
 					let setUaFn = setUaSym.AsFunc[(*ffi.CVoid, *U8) -> Unit]()
+					// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
 					_ = WithCStringCode(args.userAgent) { cua =>
 						unsafe {
-							// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
 							setUaFn.Call(settings, cua)
 						}
 						0
@@ -439,11 +439,9 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 					if let .Some(ucm) = unsafe { getUcmFn.Call(webView) } {
 						let newFn = newScriptSym.AsFunc[(*U8, I32, I32, ?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]()
 						let addScFn = addScriptSym.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> Unit]()
+						// SAFETY: Creates a `WebKitUserScript` for `WEBKIT_USER_CONTENT_INJECT_TOP_FRAME (1)` at `DOCUMENT_START (0)`.
 						_ = WithCStringCode(args.preloadScript) { csrc =>
-							if let .Some(sc) = unsafe {
-								// SAFETY: Creates a `WebKitUserScript` for `WEBKIT_USER_CONTENT_INJECT_TOP_FRAME (1)` at `DOCUMENT_START (0)`.
-								newFn.Call(csrc, 1, 0, .None, .None)
-							} {
+							if let .Some(sc) = unsafe { newFn.Call(csrc, 1, 0, .None, .None) } {
 								// SAFETY: `ucm` retains `sc`; unref drops our local reference.
 								unsafe {
 									addScFn.Call(ucm, sc)
@@ -464,9 +462,9 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 		}
 	}
 	let loadUriFn = api.webkitWebViewLoadUri.AsFunc[(*ffi.CVoid, *U8) -> Unit]()
+	// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
 	_ = WithCStringCode(args.url) { curi =>
 		unsafe {
-			// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
 			loadUriFn.Call(webView, curi)
 		}
 		0
@@ -480,125 +478,3 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	}
 	.Ok(PlatformHandles{ window: .Some(window); webView: .Some(webView) })
 }
-
-fun PlatformEvalJs(webView: ?*ffi.CVoid, script: String) -> Unit ! err.GroveError {
-	let view = match webView {
-		.Some(v) => v
-		.None => return .Err(err.GroveError.New(.InvalidInput, "webview.linux.eval_js", "missing WebKitWebView handle"))
-	}
-	let api = match GetLinuxRegistry().Current() {
-		.Some(a) => a
-		.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.eval_js", "Linux WebKit2GTK runtime not loaded"))
-	}
-	let runJsFn = api.webkitWebViewRunJs.AsFunc[(*ffi.CVoid, *U8, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> Unit]()
-	if IsGtkMainLoopActive(api) {
-		if let .Some(idleSym) = api.gIdleAdd {
-			let scriptCStr = match sffi.ToCString(script) {
-				.Some(p) => p
-				.None => return .Err(err.GroveError.New(.InvalidInput, "webview.linux.eval_js", "failed to convert script to C string"))
-			}
-			// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
-			let task = match unsafe alloc.TryAlloc[LinuxIdleEvalTask](1) {
-				.Some(p) => p
-				.None => {
-					// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
-					unsafe {
-						alloc.Free(scriptCStr)
-					}
-					return .Err(err.GroveError.New(.Internal, "webview.linux.eval_js", "failed to allocate GTK idle eval task"))
-				}
-			}
-			// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
-			unsafe {
-				*task = LinuxIdleEvalTask{ webView: view; scriptCStr: scriptCStr; runJsAddr: runJsFn.Addr() }
-			}
-			let idleFn = idleSym.AsFunc[(ffi.CFunc[(?*ffi.CVoid) -> I32], *ffi.CVoid) -> U32]()
-			// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
-			_ = unsafe {
-				idleFn.Call(ffi.CFunc[(?*ffi.CVoid) -> I32].Of(LinuxIdleEvalCallback), task as *ffi.CVoid)
-			}
-			return .Ok(.())
-		}
-	}
-	_ = WithCStringCode(script) { cscript =>
-		unsafe {
-			// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
-			runJsFn.Call(view, cscript, .None, .None, .None)
-		}
-		0
-	}
-	.Ok(.())
-}
-
-fun PlatformCloseWindow(window: ?*ffi.CVoid, webView: ?*ffi.CVoid) {
-	_ = webView
-	let win = match window {
-		.Some(w) => w
-		.None => return
-	}
-	let api = match GetLinuxRegistry().Current() {
-		.Some(a) => a
-		.None => return
-	}
-	let destroyFn = api.gtkWidgetDestroy.AsFunc[(*ffi.CVoid) -> Unit]()
-	if IsGtkMainLoopActive(api) {
-		if let .Some(idleSym) = api.gIdleAdd {
-			// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
-			if let .Some(task) = unsafe alloc.TryAlloc[LinuxIdleCloseTask](1) {
-				unsafe {
-					*task = LinuxIdleCloseTask{
-						window: .Some(win)
-						destroyAddr: destroyFn.Addr()
-						mainLevelAddr: gLinuxMainLevelAddr.Load() as USize
-						mainQuitAddr: gLinuxMainQuitAddr.Load() as USize
-					}
-				}
-				let idleFn = idleSym.AsFunc[(ffi.CFunc[(?*ffi.CVoid) -> I32], *ffi.CVoid) -> U32]()
-				// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
-				_ = unsafe {
-					idleFn.Call(ffi.CFunc[(?*ffi.CVoid) -> I32].Of(LinuxIdleCloseCallback), task as *ffi.CVoid)
-				}
-				return
-			}
-		}
-	}
-	// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
-	unsafe {
-		destroyFn.Call(win)
-	}
-	if let .Some(pendingSym) = api.gtkEventsPending {
-		if let .Some(iterSym) = api.gtkMainIterationDo {
-			let pendingFn = pendingSym.AsFunc[() -> I32]()
-			let iterFn = iterSym.AsFunc[(I32) -> I32]()
-			var i: I64 = 0
-			// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
-			for i < MAX_GTK_CLOSE_PUMP_ITERS && unsafe { pendingFn.Call() != 0 } {
-				// SAFETY: Drains pending GTK shutdown events cleanly.
-				_ = unsafe { iterFn.Call(0) }
-				i += 1
-			}
-		}
-	}
-}
-
-fun PlatformRunEventLoop(window: ?*ffi.CVoid, webView: ?*ffi.CVoid, isHidden: () -> Bool) -> Unit ! err.GroveError {
-	_ = window
-	_ = webView
-	_ = isHidden
-	let api = match GetLinuxRegistry().Current() {
-		.Some(a) => a
-		.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.event_loop", "Linux WebKit2GTK runtime not loaded"))
-	}
-	let mainSym = match api.gtkMain {
-		.Some(s) => s
-		.None => return .Err(err.GroveError.New(.Unsupported, "webview.linux.event_loop", "missing gtk_main symbol"))
-	}
-	let mainFn = mainSym.AsFunc[() -> Unit]()
-	// SAFETY: Runs GTK3 main loop until `LinuxOnWindowDestroy` calls `gtk_main_quit()`.
-	unsafe {
-		mainFn.Call()
-	}
-	.Ok(.())
-}
-
-fun PlatformRequestEventLoopQuit() {}

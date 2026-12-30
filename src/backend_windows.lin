@@ -135,10 +135,7 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 				hIconSm: .None
 			}
 			let regFn = regClassSym.AsFunc[(*WinWndClassExA) -> U16]()
-			let atom = unsafe {
-				// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
-				regFn.Call(&wc)
-			}
+			let atom = CallWinRegisterClassExA(regFn, &wc)
 			if atom != 0u16 {
 				1
 			} else {
@@ -579,3 +576,8 @@ fun PlatformRunEventLoop(window: ?*ffi.CVoid, webView: ?*ffi.CVoid, isHidden: ()
 }
 
 fun PlatformRequestEventLoopQuit() {}
+
+fun CallWinRegisterClassExA(regFn: ffi.CFunc[(*WinWndClassExA) -> U16], wc: *WinWndClassExA) -> U16 {
+	// SAFETY: Caller passes stack-allocated `WinWndClassExA` with NUL-terminated class name live for this synchronous call.
+	unsafe regFn.Call(wc)
+}

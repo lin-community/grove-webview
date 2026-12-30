@@ -207,10 +207,10 @@ fun EnsurePrivateUnixLockDir(api: UnixLockApi) -> String ! err.GroveError {
 	let lockDir = base + "/grove-webview-locks-" + (uid as I64).ToString()
 
 	let mkdirFn = api.mkdirSym.AsFunc[(*U8, U32) -> I32]()
+	// SAFETY: `cdir` is NUL-terminated and lives for the synchronous `mkdir` call.
 	_ = WithCStringCode(lockDir) { cdir =>
-		unsafe {
-			mkdirFn.Call(cdir, UNIX_DIR_MODE_0700)
-		}
+		let rc = unsafe { mkdirFn.Call(cdir, UNIX_DIR_MODE_0700) }
+		rc
 	}
 	match fs.Lstat(lockDir) {
 		.Ok(meta) => {
@@ -232,10 +232,10 @@ fun EnsurePrivateUnixLockDir(api: UnixLockApi) -> String ! err.GroveError {
 	}
 	if let .Some(chmodSym) = api.chmodSym {
 		let chmodFn = chmodSym.AsFunc[(*U8, U32) -> I32]()
+		// SAFETY: `cdir` is NUL-terminated and lives for the synchronous `chmod` call.
 		_ = WithCStringCode(lockDir) { cdir =>
-			unsafe {
-				chmodFn.Call(cdir, UNIX_DIR_MODE_0700)
-			}
+			let rc = unsafe { chmodFn.Call(cdir, UNIX_DIR_MODE_0700) }
+			rc
 		}
 	}
 	.Ok(lockDir)
@@ -282,10 +282,10 @@ fun CreateUnixLockFileAtomic(api: UnixLockApi, lockDir: String, lockPath: String
 		_ = unsafe { closeFn.Call(createdFd) }
 
 		// Publish atomically; `link` fails with EEXIST if another contender or symlink exists.
+		// SAFETY: `tmplPtr` and `cLockPath` are NUL-terminated and live for the synchronous `link` call.
 		_ = WithCStringCode(lockPath) { cLockPath =>
-			unsafe {
-				linkFn.Call(tmplPtr, cLockPath)
-			}
+			let rc = unsafe { linkFn.Call(tmplPtr, cLockPath) }
+			rc
 		}
 		// Always unlink the temporary hardlink regardless of whether `link` won the race.
 		// SAFETY: `tmplPtr` is still the live NUL-terminated path created by `mkstemp`.
@@ -322,17 +322,17 @@ fun AcquireUnixSingleInstanceLock(appId: String) -> SingleInstanceToken ! err.Gr
 	let closeFn = api.closeSym.AsFunc[(I32) -> I32]()
 	let flags = UNIX_O_RDWR | UNIX_O_CLOEXEC | UNIX_O_NOFOLLOW
 
+	// SAFETY: `cpath` is NUL-terminated and lives for the synchronous `open` call.
 	var fd = WithCStringCode(lockPath) { cpath =>
-		unsafe {
-			openFn.Call(cpath, flags)
-		}
+		let r = unsafe { openFn.Call(cpath, flags) }
+		r
 	}
 	if fd < 0 {
 		try CreateUnixLockFileAtomic(api, lockDir, lockPath)
+		// SAFETY: `cpath` is NUL-terminated and lives for the synchronous `open` call.
 		fd = WithCStringCode(lockPath) { cpath =>
-			unsafe {
-				openFn.Call(cpath, flags)
-			}
+			let r = unsafe { openFn.Call(cpath, flags) }
+			r
 		}
 	}
 	if fd < 0 {

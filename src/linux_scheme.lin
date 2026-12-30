@@ -52,9 +52,9 @@ fun PlatformWindowControl(
 	if cmd == WIN_CMD_TITLE {
 		try ValidateCStringField("title", title, MAX_TITLE_BYTES, false)
 		let setTitleFn = api.gtkWindowSetTitle.AsFunc[(*ffi.CVoid, *U8) -> Unit]()
+		// SAFETY: `win` is a live `GtkWindow*` and `ctitle` is NUL-terminated for the call duration.
 		_ = WithCStringCode(title) { ctitle =>
 			unsafe {
-				// SAFETY: `win` is a live `GtkWindow*` and `ctitle` is NUL-terminated for the call duration.
 				setTitleFn.Call(win, ctitle)
 			}
 			0

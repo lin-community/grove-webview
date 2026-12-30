@@ -13,10 +13,10 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
-requested = "version:>=0.3.5"
-rev = "d896b42a9a32ba5d89d87c6d13332b731f5aa4ea"
+requested = "version:>=0.3.7"
+rev = "b0865a991579fa8ea768bd3d45bde9497ca2f3fa"
 pkg = "lin-community/bytes"
-version = "0.3.7"
+version = "0.3.8"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -40,19 +40,19 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "dep_ws"
 git = "https://github.com/lin-community/ws.git"
-requested = "version:>=0.5.0"
-rev = "624de027edb577c5934868c393b0761a13c9d83a"
+requested = "version:>=0.5.3"
+rev = "63b71d8b3d82421e145103c17bfd43b17d5570bd"
 pkg = "lin-community/ws"
-version = "0.5.3"
+version = "0.5.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "dynload"
 git = "https://github.com/lin-community/dynload.git"
-requested = "version:>=0.1.5"
-rev = "2fc4f9cd20d73011918ce80c59484308692d9284"
+requested = "version:>=0.1.7"
+rev = "142fc233eb39801dbd709d422f56099ba6dfaae9"
 pkg = "lin-community/dynload"
-version = "0.1.6"
+version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -77,10 +77,10 @@ deps = ["bytes", "dep_ws", "gzip", "router", "tzdb", "url"]
 [[package]]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
-requested = "version:>=0.3.0"
-rev = "4e52b69da175ba0dea5e8bdd57c8e723b6fa26cd"
+requested = "version:>=0.3.2"
+rev = "cffcda8d1865ceff843732486a5ef0bed3b0fa95"
 pkg = "lin-community/gzip"
-version = "0.3.2"
+version = "0.3.3"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -133,30 +133,30 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "router"
 git = "https://github.com/lin-community/router.git"
-requested = "version:>=0.1.10"
-rev = "5cbe96f56c2dadc430d608008b3644c869a3b094"
+requested = "version:>=0.1.12"
+rev = "039fca8bc1e6078365f648166dcafa4434767f3f"
 pkg = "lin-community/router"
-version = "0.1.12"
+version = "0.1.14"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["smart_http"]
 
 [[package]]
 name = "smart_http"
 git = "https://github.com/lin-community/smart-http.git"
-requested = "version:^0.1.0"
-rev = "a54086bc2690e707bf9fe247d9a7248736e4c5eb"
+requested = "version:^0.2.0"
+rev = "f67dfe25ef2a9898e4ac0188f19702a2b45becf7"
 pkg = "lin-community/smart-http"
-version = "0.1.1"
+version = "0.2.0"
 registry = "https://linlang-dev.github.io/packages"
-deps = ["bytes", "smart_socket", "tlcp", "tls"]
+deps = ["bytes", "smart_socket"]
 
 [[package]]
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
-requested = "version:^0.2.3"
-rev = "a50b2147080fb6a985b9ced53d21cb9c776603d6"
+requested = "version:>=0.2.6"
+rev = "03b5ff32458127ae9af552a075b706a99e682168"
 pkg = "lin-community/smart-socket"
-version = "0.2.4"
+version = "0.2.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -219,10 +219,10 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "url"
 git = "https://github.com/lin-community/url.git"
-requested = "version:>=0.2.0"
-rev = "dbc0ee9567b6bba735d05b0aba83624a7869bd1e"
+requested = "version:>=0.2.2"
+rev = "71a0fc34c0e9fbdbcdb2a133c374c3c264b6a48e"
 pkg = "lin-community/url"
-version = "0.2.2"
+version = "0.2.3"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]

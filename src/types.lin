@@ -332,7 +332,18 @@ def DriverLock {
 
 // --- Native C-String Helper ---
 
+@When(BuildTarget.HAS_THREADS)
 let gCStringFallbackLock: dynload.LoaderLock = dynload.LoaderLock.New()
+
+@When(BuildTarget.HAS_THREADS)
+fun WithCStringFallbackLock[R](op: () -> R) -> R {
+	gCStringFallbackLock.With(op)
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun WithCStringFallbackLock[R](op: () -> R) -> R {
+	op()
+}
 
 /// Executes `op` with a NUL-terminated copy of `s` (stack buffer fast path for `< 1024` bytes).
 /// Caller MUST validate `s` has no embedded NUL bytes prior to calling.
@@ -350,7 +361,7 @@ fun WithCStringCode(s: String, op: (*U8) -> I32) -> I32 {
 		// and remains live for the synchronous duration of `op`.
 		return unsafe { op(buf.AsPtr()) }
 	}
-	gCStringFallbackLock.With { =>
+	WithCStringFallbackLock { =>
 		match sffi.ToCString(s) {
 			.Some(p) => {
 				defer {
@@ -379,7 +390,7 @@ fun WithCStringPtr(s: String, op: (*U8) -> ?*ffi.CVoid) -> ?*ffi.CVoid {
 		// and remains live for the synchronous duration of `op`.
 		return unsafe { op(buf.AsPtr()) }
 	}
-	gCStringFallbackLock.With { =>
+	WithCStringFallbackLock { =>
 		match sffi.ToCString(s) {
 			.Some(p) => {
 				defer {
