@@ -1,6 +1,6 @@
 [package]
 name = "grove-webview"
-version = "0.5.1"
+version = "0.5.2"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Thin cross-platform native WebView FFI plugin for grove.webview (WebView2 / WKWebView / WebKit2GTK) built on dynload."
