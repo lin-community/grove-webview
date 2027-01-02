@@ -85,6 +85,7 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let coHr = unsafe { coInitFn.Call(.None, COM_COINIT_APARTMENTTHREADED) }
 	if coHr == COM_S_OK || coHr == COM_S_FALSE {
+		// SAFETY: `hostPtr` is a live `WinWebViewHost` allocated by `AllocWinHost` and owned until `CleanupWinHost`.
 		unsafe {
 			(*hostPtr).comOwned = 1
 		}
@@ -177,9 +178,9 @@ fun PlatformOpenWindow(args: WindowInitArgs, cfg: WebViewConfig) -> PlatformHand
 		}
 	}
 	let createWinFn = createWinSym.AsFunc[(U32, *U8, *U8, U32, I32, I32, I32, I32, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]()
-	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 	let hwndOpt = WithCStringPtr(className) { cname =>
 		WithCStringPtr(args.title) { ctitle =>
+			// SAFETY: `createWinFn` is resolved `CreateWindowExA`; `cname` and `ctitle` are NUL-terminated C strings live for this call.
 			unsafe {
 				createWinFn.Call(
 					0u32,
@@ -304,9 +305,11 @@ fun CreateWebView2Env(api: WebView2Api) -> *ffi.CVoid ! err.GroveError {
 		_ = ComHandlerRelease(.Some(envHandler as *ffi.CVoid))
 		return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "CreateCoreWebView2EnvironmentWithOptions failed"))
 	}
-	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
+	// SAFETY: `envHandler` is a live COM completion handler allocated by `AllocComHandler` until `ComHandlerRelease` below.
 	let completed = unsafe { PumpStaUntilHandlerDone(api, envHandler) }
+	// SAFETY: `envHandler` remains live and STA pump has completed before reading `resultHr` and taking `outPtr`.
 	let resHr = unsafe { (*envHandler).resultHr }
+	// SAFETY: `envHandler` remains live; `ComHandlerTakeOutPtr` transfers ownership of the COM environment pointer once.
 	let envOpt = unsafe { ComHandlerTakeOutPtr(envHandler) }
 	_ = ComHandlerRelease(.Some(envHandler as *ffi.CVoid))
 	if !completed || !ComSucceeded(resHr) {
@@ -339,9 +342,11 @@ fun CreateWebView2Controller(api: WebView2Api, envPtr: *ffi.CVoid, hwnd: *ffi.CV
 		_ = ComHandlerRelease(.Some(ctrlHandler as *ffi.CVoid))
 		return .Err(err.GroveError.New(.Unsupported, "webview.windows.open", "CreateCoreWebView2Controller call failed"))
 	}
-	// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
+	// SAFETY: `ctrlHandler` is a live COM completion handler allocated by `AllocComHandler` until `ComHandlerRelease` below.
 	let completed = unsafe { PumpStaUntilHandlerDone(api, ctrlHandler) }
+	// SAFETY: `ctrlHandler` remains live and STA pump has completed before reading `resultHr` and taking `outPtr`.
 	let resHr = unsafe { (*ctrlHandler).resultHr }
+	// SAFETY: `ctrlHandler` remains live; `ComHandlerTakeOutPtr` transfers ownership of the COM controller pointer once.
 	let ctrlOpt = unsafe { ComHandlerTakeOutPtr(ctrlHandler) }
 	_ = ComHandlerRelease(.Some(ctrlHandler as *ffi.CVoid))
 	if !completed || !ComSucceeded(resHr) {
@@ -384,12 +389,14 @@ fun AcquireAndNavigateWebView2(
 		// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 		if ComSucceeded(unsafe { getSettingsFn.Call(webViewPtr, &settingsPtr) }) {
 			if let .Some(settings) = settingsPtr {
+				// SAFETY: `settings` is a non-null `ICoreWebView2Settings` COM interface; slot index matches WebView2 ABI.
 				if let .Some(putDevSlot) = unsafe ComGetVtblSlot(.Some(settings), WV2_SETTINGS_PUT_DEVTOOLS_SLOT) {
 					let putDevFn = putDevSlot as ffi.CFunc[(*ffi.CVoid, I32) -> I32]
 					let devFlag: I32 = if args.allowDevTools { 1 } else { 0 }
 					// SAFETY: Win32/WebView2 COM pointer and UTF-16LE buffers are validated non-null and owned for the C-ABI call duration.
 					_ = unsafe { putDevFn.Call(settings, devFlag) }
 				}
+				// SAFETY: `settings` is a live COM interface pointer owned by this scope and released exactly once here.
 				_ = unsafe { ComSafeRelease(.Some(settings)) }
 			}
 		}

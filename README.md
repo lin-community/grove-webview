@@ -23,7 +23,7 @@ Thin cross-platform native WebView **FFI plugin** for [`grove.webview`](https://
   - `WebViewConfig.runEventLoop` defaults to `true` (blocking in the native OS GUI event loop inside `Open`, and returning `.Ok(.())` for post-exit fallback `EvalJs` when `exitedNormally == true`). Set `runEventLoop: false` to configure the window before calling `driver.RunEventLoop()`.
   - `WebViewConfig.singleInstance` + `appId` acquire an OS-level lock (Unix `open` + `flock` in `src/unix_lock.lin`, Windows `CreateMutexW` + `ERROR_ALREADY_EXISTS`) returning `GroveErrorKind.LimitExceeded` on conflict and releasing automatically on `Close()`.
   - `backgroundColorHex` (`#RRGGBB` / `#RRGGBBAA` via pure-Lin `ParseHexColorRgba`) and `frameless` are wired natively across all three OSes to eliminate dark-mode startup white flash.
-  - Heap-boxed state paired with a `Channel[Bool](1)` lock; `Close()` is idempotent and coroutine-safe.
+  - Heap-boxed state paired with a `Mutex`-backed `DriverLock`; `Close()` is idempotent and coroutine-safe.
 - **Paired with `dialogs@0.1.1`**:
   - File open/save pickers, folder pickers, message boxes, desktop notifications, and system tray icons are intentionally **not** duplicated here. Register command handlers in `grove.webview` that call `lin-community/dialogs` (`>= 0.1.1`) gated by `Capability.Dialogs`.
 
@@ -31,8 +31,8 @@ Thin cross-platform native WebView **FFI plugin** for [`grove.webview`](https://
 
 ```toml
 [dependencies]
-"lin-community/grove" = { version = ">=0.7.0", features = ["webview"] }
-grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.5.0" }
+"lin-community/grove" = { version = ">=0.9.0", features = ["webview"] }
+grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.5.4" }
 ```
 
 ```lin
@@ -97,15 +97,15 @@ fun Main() {
 
 ## Performance Baselines
 
-Measured with `lin bench . --samples 5 --time 200ms` on **Lin 0.21.0 (`aarch64-macos`)**:
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` on **Lin 0.22.0 (`aarch64-macos`)**:
 
 | Benchmark | Median | +/- | Mean | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchValidateLaunchUrl` | 284.7 ns | 5.9% | 288.0 ns | 0 B | 0 |
-| `BenchResolveWebViewCandidates` | 2.2 µs | 6.0% | 2.3 µs | 192 B | 4 |
-| `BenchBuildWindowInitArgs` | 629.3 ns | 7.5% | 641.4 ns | 0 B | 0 |
-| `BenchEscapeJsEvalPayload` | 1.8 µs | 7.2% | 1.9 µs | 120 B | 2 |
-| `BenchValidateLaunchUrlWithScheme` | 213.3 ns | 9.1% | 224.0 ns | 0 B | 0 |
+| `BenchValidateLaunchUrl` | 221.8 ns | 3.0% | 222.6 ns | 0 B | 0 |
+| `BenchResolveWebViewCandidates` | 533.4 ns | 0.1% | 533.6 ns | 194 B | 4 |
+| `BenchBuildWindowInitArgs` | 349.8 ns | 2.9% | 348.9 ns | 0 B | 0 |
+| `BenchEscapeJsEvalPayload` | 740.0 ns | 0.8% | 737.3 ns | 118 B | 2 |
+| `BenchValidateLaunchUrlWithScheme` | 170.1 ns | 4.1% | 173.4 ns | 0 B | 0 |
 
 ## Testing (Headless 2-OS CI)
 

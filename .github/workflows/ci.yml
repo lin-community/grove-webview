@@ -74,7 +74,7 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: WASI check
         if: runner.os == 'Linux'
@@ -98,9 +98,16 @@ jobs:
       - name: Run tests
         run: lin test --no-cache -v .
 
+      - name: Run tests (--opt speed)
+        run: lin test --no-cache --opt speed -v .
+
       - name: Race tests
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: UBSan tests
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v .
 
   check-macos-manual:
     name: Check (macos-latest, manual)
@@ -125,7 +132,7 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .

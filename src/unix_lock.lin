@@ -5,7 +5,7 @@
 //! - Strictly validates and sanitizes `appId` into an injective `[a-zA-Z0-9_-]` filename stem
 //!   (blocks `/`, `\`, `..`, NUL, and control characters even if called directly).
 //! - Places lock files inside a private `0700` per-UID directory under `$XDG_RUNTIME_DIR` or
-//!   `std.os.TempDir()` (never world-writable `/tmp/grove-webview-<appId>.lock`).
+//!   `std.os.TempDir()` (never directly in a world-writable shared temp directory).
 //! - Creates lock files via `mkstemp` (`O_CREAT|O_EXCL`, mode `0600`) + atomic `link` + `unlink`
 //!   and opens with `O_RDWR | O_CLOEXEC | O_NOFOLLOW` so symlinks and mode/TOCTOU races are
 //!   rejected fail-closed while keeping every FFI call non-variadic (100% ARM64 macOS ABI safe).

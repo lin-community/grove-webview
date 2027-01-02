@@ -8,7 +8,7 @@ import core.alloc
 import std.ffi as sffi
 
 /// Package version.
-pub const VERSION: String = "0.5.2"
+pub const VERSION: String = "0.5.4"
 
 /// Environment variable overriding the native WebView shared library path.
 pub const ENV_WEBVIEW_LIB: String = "GROVE_WEBVIEW_LIB"
@@ -286,31 +286,21 @@ pub fun MapDynError(op: String, e: dynload.DynError) -> err.GroveError {
 	err.GroveError.New(kind, op, e.ToString())
 }
 
-// --- Channel-Backed Driver Lock (C4 / C7) ---
+// --- Mutex-Backed Driver Lock ---
 
 @When(BuildTarget.HAS_THREADS)
 struct DriverLock {
-	ch: Channel[Bool]
+	mu: Mutex[Unit]
 }
 
 @When(BuildTarget.HAS_THREADS)
 def DriverLock {
 	fun New() -> DriverLock {
-		let ch = Channel[Bool].New(1)
-		_ = ch.TrySend(true)
-		DriverLock{ ch: ch }
+		DriverLock{ mu: Mutex[Unit].New(.()) }
 	}
 
-	fun Lock(self) {
-		let got = <-self.ch
-		match got {
-			.Some(_) => {}
-			.None => panic "grove-webview driver lock channel closed"
-		}
-	}
-
-	fun Unlock(self) {
-		_ = self.ch.TrySend(true)
+	fun With[R](self, f: () -> R) -> R {
+		self.mu.With(_ => f())
 	}
 }
 
@@ -325,9 +315,9 @@ def DriverLock {
 		DriverLock{ dummy: false }
 	}
 
-	fun Lock(self) {}
-
-	fun Unlock(self) {}
+	fun With[R](self, f: () -> R) -> R {
+		f()
+	}
 }
 
 // --- Native C-String Helper ---

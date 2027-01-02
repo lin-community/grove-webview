@@ -101,6 +101,7 @@ fun LinuxQuitMainLoopIfActive(mainLevelAddr: USize, mainQuitAddr: USize) {
 	// SAFETY: GTK3/WebKit2GTK/GLib symbol resolved via dynload; widget/task pointers are non-null and valid for the C-ABI call duration.
 	if unsafe { levelFn.Call() } > 0u32 {
 		let quitFn = mainQuitAddr as ffi.CFunc[() -> Unit]
+		// SAFETY: `quitFn` is resolved `gtk_main_quit` and `gtk_main_level() > 0` guarantees an active GTK main loop.
 		unsafe {
 			quitFn.Call()
 		}

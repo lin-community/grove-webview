@@ -23,7 +23,7 @@
   - `WebViewConfig.runEventLoop` 默认为 `true`（在 `Open` 中阻塞进入原生 OS GUI 主循环，正常关窗退出置 `exitedNormally = true` 使 `RunWith` 兜底 `EvalJs` 兼容返回 `.Ok(.())`）；设为 `false` 可在进入 `driver.RunEventLoop()` 前先配置窗口。
   - `WebViewConfig.singleInstance` + `appId` 获取操作系统级单实例锁（Unix `open` + `flock` 位于 `src/unix_lock.lin`，Windows `CreateMutexW` + `ERROR_ALREADY_EXISTS`），冲突返 `GroveErrorKind.LimitExceeded`，`Close()` 时自动释放。
   - `backgroundColorHex`（经纯 Lin `ParseHexColorRgba` 解析 `#RRGGBB` / `#RRGGBBAA`）与 `frameless` 已在三端原生接线，根治暗色模式启动闪白。
-  - 使用堆箱状态 + 同级 `Channel[Bool](1)` 信号量锁，`Close()` 幂等且支持多协程并发调用。
+  - 使用堆箱状态 + `Mutex` 驱动互斥锁，`Close()` 幂等且支持多协程并发调用。
 - **与 `dialogs@0.1.1` 天然配对**：
   - 本仓**不重复实现**文件选择/保存对话框、文件夹选择、消息框、系统通知和托盘图标；应用层在 `grove.webview` 注册受 `Capability.Dialogs` 管控的命令回调时直接调用 `lin-community/dialogs`（`>= 0.1.1`）即可。
 
@@ -31,8 +31,8 @@
 
 ```toml
 [dependencies]
-"lin-community/grove" = { version = ">=0.7.0", features = ["webview"] }
-grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.5.0" }
+"lin-community/grove" = { version = ">=0.9.0", features = ["webview"] }
+grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.5.4" }
 ```
 
 ```lin
@@ -97,15 +97,15 @@ fun Main() {
 
 ## 性能基线（Performance Baselines）
 
-在 **Lin 0.21.0（`aarch64-macos`）** 下执行 `lin bench . --samples 5 --time 200ms` 的实测结果：
+在 **Lin 0.22.0（`aarch64-macos`）** 下执行 `lin bench --opt speed --time 100ms --samples 3 .` 的实测结果：
 
 | 基准项 | 中位数 (Median) | 波动 (+/-) | 均值 (Mean) | B/op | allocs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchValidateLaunchUrl` | 284.7 ns | 5.9% | 288.0 ns | 0 B | 0 |
-| `BenchResolveWebViewCandidates` | 2.2 µs | 6.0% | 2.3 µs | 192 B | 4 |
-| `BenchBuildWindowInitArgs` | 629.3 ns | 7.5% | 641.4 ns | 0 B | 0 |
-| `BenchEscapeJsEvalPayload` | 1.8 µs | 7.2% | 1.9 µs | 120 B | 2 |
-| `BenchValidateLaunchUrlWithScheme` | 213.3 ns | 9.1% | 224.0 ns | 0 B | 0 |
+| `BenchValidateLaunchUrl` | 221.8 ns | 3.0% | 222.6 ns | 0 B | 0 |
+| `BenchResolveWebViewCandidates` | 533.4 ns | 0.1% | 533.6 ns | 194 B | 4 |
+| `BenchBuildWindowInitArgs` | 349.8 ns | 2.9% | 348.9 ns | 0 B | 0 |
+| `BenchEscapeJsEvalPayload` | 740.0 ns | 0.8% | 737.3 ns | 118 B | 2 |
+| `BenchValidateLaunchUrlWithScheme` | 170.1 ns | 4.1% | 173.4 ns | 0 B | 0 |
 
 ## 测试与无头 2-OS CI
 

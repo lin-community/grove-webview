@@ -30,7 +30,7 @@ struct NativeDriverState {
 
 /// Native OS WebView driver implementing `grove.webview.WebViewDriver` and `WindowController`.
 ///
-/// Uses heap-boxed lifecycle state paired with a sibling `Channel[Bool](1)` lock for
+/// Uses heap-boxed lifecycle state paired with a `Mutex`-backed `DriverLock` for
 /// coroutine-safe, idempotent `Open`, `EvalJs`, `Close`, and `IsOpen`.
 pub struct NativeWebViewDriver {
 	state: ^NativeDriverState
@@ -148,50 +148,41 @@ fun NewHeadlessTestDriver(cfg: WebViewConfig) -> NativeWebViewDriver {
 def NativeWebViewDriver {
 	/// Returns `true` if the driver currently has an open window and has not been closed.
 	pub fun IsOpen(self) -> Bool {
-		self.lock.Lock()
-		let isOpen = (*self.state).open && !(*self.state).closed
-		self.lock.Unlock()
-		isOpen
+		let st = self.state
+		self.lock.With { => (*st).open && !(*st).closed }
 	}
 
 	/// Returns the selected native backend identifier (e.g. `"webview2"`, `"wkwebview"`, `"webkit2gtk"`).
 	pub fun Backend(self) -> String {
-		self.lock.Lock()
-		let backend = (*self.state).backend
-		self.lock.Unlock()
-		backend
+		let st = self.state
+		self.lock.With { => (*st).backend }
 	}
 
 	/// Returns the resolved native runtime library path.
 	pub fun LibraryPath(self) -> String {
-		self.lock.Lock()
-		let path = (*self.state).libraryPath
-		self.lock.Unlock()
-		path
+		let st = self.state
+		self.lock.With { => (*st).libraryPath }
 	}
 
 	/// Returns whether `https://` remote URLs are permitted by this driver's config.
 	pub fun AllowHttpsRemote(self) -> Bool {
-		self.lock.Lock()
-		let allow = (*self.state).cfg.allowHttpsRemote
-		self.lock.Unlock()
-		allow
+		let st = self.state
+		self.lock.With { => (*st).cfg.allowHttpsRemote }
 	}
 
 	/// Returns this window's identifier (default `"main"`).
 	pub fun WindowId(self) -> String {
-		self.lock.Lock()
-		let id = (*self.state).windowId
-		self.lock.Unlock()
-		id
+		let st = self.state
+		self.lock.With { => (*st).windowId }
 	}
 
 	/// Assigns a validated identifier to this window (`1..64` ASCII `[A-Za-z0-9._-]`).
 	pub fun SetWindowId(self, id: String) -> Unit ! err.GroveError {
 		try ValidateWindowId(id)
-		self.lock.Lock()
-		(*self.state).windowId = id
-		self.lock.Unlock()
+		let st = self.state
+		self.lock.With { =>
+			(*st).windowId = id
+		}
 		.Ok(.())
 	}
 
@@ -210,19 +201,23 @@ def NativeWebViewDriver {
 	pub fun AcquireSingleInstance(self, appId: String) -> Unit ! err.GroveError {
 		try ValidateWindowId(appId)
 		let tok = try PlatformAcquireSingleInstance(appId)
-		self.lock.Lock()
-		if (*self.state).closed {
-			self.lock.Unlock()
+		let st = self.state
+		let res = self.lock.With { =>
+			if (*st).closed {
+				return .(true, Option[*ffi.CVoid].None, -1i32)
+			}
+			let prevH = (*st).singleInstanceHandle
+			let prevFd = (*st).singleInstanceFd
+			(*st).singleInstanceHandle = tok.handle
+			(*st).singleInstanceFd = tok.fd
+			.(false, prevH, prevFd)
+		}
+		if res.0 {
 			PlatformReleaseSingleInstance(tok.handle, tok.fd)
 			return .Err(err.GroveError.New(.InvalidInput, "webview.single_instance", "driver is already closed"))
 		}
-		let prevHandle = (*self.state).singleInstanceHandle
-		let prevFd = (*self.state).singleInstanceFd
-		(*self.state).singleInstanceHandle = tok.handle
-		(*self.state).singleInstanceFd = tok.fd
-		self.lock.Unlock()
-		if prevHandle != .None || prevFd >= 0 {
-			PlatformReleaseSingleInstance(prevHandle, prevFd)
+		if res.1 != .None || res.2 >= 0 {
+			PlatformReleaseSingleInstance(res.1, res.2)
 		}
 		.Ok(.())
 	}
@@ -233,91 +228,82 @@ def NativeWebViewDriver {
 	/// `grove.webview.WebViewApp.RunWith` return `.Ok(.())`, then deterministically releases
 	/// window handles and any acquired single-instance lock.
 	pub fun RunEventLoop(self) -> Unit ! err.GroveError {
-		self.lock.Lock()
-		let isOpen = (*self.state).open && !(*self.state).closed
-		let hookEnabled = (*self.state).hookEnabled
-		let win = (*self.state).windowHandle
-		let view = (*self.state).webViewHandle
-		let statePtr = self.state
-		self.lock.Unlock()
-		if !isOpen {
+		let st = self.state
+		let snap = self.lock.With { =>
+			.((*st).open && !(*st).closed, (*st).hookEnabled, (*st).windowHandle, (*st).webViewHandle)
+		}
+		if !snap.0 {
 			return .Err(err.GroveError.New(.InvalidInput, "webview.event_loop", "driver window is not open"))
 		}
-		if hookEnabled {
-			self.lock.Lock()
-			if !(*self.state).closed {
-				(*self.state).exitedNormally = true
+		if snap.1 {
+			let si = self.lock.With { =>
+				if !(*st).closed {
+					(*st).exitedNormally = true
+				}
+				(*st).open = false
+				let h = (*st).singleInstanceHandle
+				let fd = (*st).singleInstanceFd
+				(*st).singleInstanceHandle = .None
+				(*st).singleInstanceFd = -1
+				.(h, fd)
 			}
-			(*self.state).open = false
-			let siHandle = (*self.state).singleInstanceHandle
-			let siFd = (*self.state).singleInstanceFd
-			(*self.state).singleInstanceHandle = .None
-			(*self.state).singleInstanceFd = -1
-			self.lock.Unlock()
-			if siHandle != .None || siFd >= 0 {
-				PlatformReleaseSingleInstance(siHandle, siFd)
+			if si.0 != .None || si.1 >= 0 {
+				PlatformReleaseSingleInstance(si.0, si.1)
 			}
 			return .Ok(.())
 		}
-		let loopRes = PlatformRunEventLoop(win, view) { =>
-			self.lock.Lock()
-			let h = (*statePtr).explicitlyHidden
-			self.lock.Unlock()
-			h
+		let lk = self.lock
+		let loopRes = PlatformRunEventLoop(snap.2, snap.3) { =>
+			lk.With { => (*st).explicitlyHidden }
 		}
-		var winToClose: ?*ffi.CVoid = .None
-		var viewToClose: ?*ffi.CVoid = .None
-		var siHandle: ?*ffi.CVoid = .None
-		var siFd: I32 = -1
-		self.lock.Lock()
-		match loopRes {
-			.Ok(_) => {
-				if !(*self.state).closed {
-					(*self.state).exitedNormally = true
-				}
+		let normalExit = match loopRes {
+			.Ok(_) => true
+			.Err(_) => false
+		}
+		let cleanup = self.lock.With { =>
+			if normalExit && !(*st).closed {
+				(*st).exitedNormally = true
 			}
-			.Err(_) => {}
+			(*st).open = false
+			let w = (*st).windowHandle
+			let v = (*st).webViewHandle
+			let h = (*st).singleInstanceHandle
+			let fd = (*st).singleInstanceFd
+			(*st).windowHandle = .None
+			(*st).webViewHandle = .None
+			(*st).singleInstanceHandle = .None
+			(*st).singleInstanceFd = -1
+			.(w, v, h, fd)
 		}
-		(*self.state).open = false
-		winToClose = (*self.state).windowHandle
-		viewToClose = (*self.state).webViewHandle
-		(*self.state).windowHandle = .None
-		(*self.state).webViewHandle = .None
-		siHandle = (*self.state).singleInstanceHandle
-		siFd = (*self.state).singleInstanceFd
-		(*self.state).singleInstanceHandle = .None
-		(*self.state).singleInstanceFd = -1
-		self.lock.Unlock()
-		if winToClose != .None || viewToClose != .None {
-			PlatformCloseWindow(winToClose, viewToClose)
+		if cleanup.0 != .None || cleanup.1 != .None {
+			PlatformCloseWindow(cleanup.0, cleanup.1)
 		}
-		if siHandle != .None || siFd >= 0 {
-			PlatformReleaseSingleInstance(siHandle, siFd)
+		if cleanup.2 != .None || cleanup.3 >= 0 {
+			PlatformReleaseSingleInstance(cleanup.2, cleanup.3)
 		}
 		loopRes
 	}
 
 	fun RunWindowCmd(self, cmd: I32, title: String, width: I64, height: I64, flag: Bool) -> Unit ! err.GroveError {
-		self.lock.Lock()
-		let isOpen = (*self.state).open && !(*self.state).closed
-		let hookEnabled = (*self.state).hookEnabled
-		let win = (*self.state).windowHandle
-		self.lock.Unlock()
-		if !isOpen {
+		let st = self.state
+		let snap = self.lock.With { =>
+			.((*st).open && !(*st).closed, (*st).hookEnabled, (*st).windowHandle)
+		}
+		if !snap.0 {
 			return .Err(err.GroveError.New(.InvalidInput, "webview.window", "driver window is not open"))
 		}
-		if hookEnabled {
+		if snap.1 {
 			return .Err(err.GroveError.New(.Unsupported, "webview.window", "headless test driver has no native window handle"))
 		}
-		try PlatformWindowControl(win, cmd, title, width, height, flag)
+		try PlatformWindowControl(snap.2, cmd, title, width, height, flag)
 		if cmd == WIN_CMD_HIDE {
-			self.lock.Lock()
-			(*self.state).explicitlyHidden = true
-			self.lock.Unlock()
+			self.lock.With { =>
+				(*st).explicitlyHidden = true
+			}
 		} else if cmd == WIN_CMD_SHOW {
-			self.lock.Lock()
-			(*self.state).explicitlyHidden = false
-			self.lock.Unlock()
+			self.lock.With { =>
+				(*st).explicitlyHidden = false
+			}
 		}
 		.Ok(.())
 	}
@@ -328,18 +314,14 @@ def NativeWebViewDriver: webview.WebViewDriver {
 	/// the single-instance lock, opens the window, and blocks in `RunEventLoop` when
 	/// `cfg.runEventLoop == true` (non-headless drivers).
 	pub fun Open(self, url: String, opts: webview.WindowOptions) -> Unit ! err.GroveError {
-		self.lock.Lock()
-		let cfg = (*self.state).cfg
-		let alreadyClosed = (*self.state).closed
-		let alreadyOpen = (*self.state).open
-		let hookEnabled = (*self.state).hookEnabled
-		self.lock.Unlock()
-
+		let st = self.state
+		let pre = self.lock.With { => .((*st).cfg, (*st).closed, (*st).open, (*st).hookEnabled) }
+		let cfg = pre.0
 		let initArgs = try BuildWindowInitArgs(url, opts, cfg)
-		if alreadyClosed {
+		if pre.1 {
 			return .Err(err.GroveError.New(.InvalidInput, "webview.open", "driver is already closed"))
 		}
-		if alreadyOpen {
+		if pre.2 {
 			return .Err(err.GroveError.New(.InvalidInput, "webview.open", "driver window is already open"))
 		}
 
@@ -349,34 +331,33 @@ def NativeWebViewDriver: webview.WebViewDriver {
 			acquiredInOpen = true
 		}
 
-		if hookEnabled {
-			self.lock.Lock()
-			if (*self.state).closed {
-				self.lock.Unlock()
+		if pre.3 {
+			let hookErr: ?String = self.lock.With { =>
+				if (*st).closed {
+					return Option[String].Some("driver is already closed")
+				}
+				if (*st).open {
+					return Option[String].Some("driver window is already open")
+				}
+				(*st).open = true
+				(*st).exitedNormally = false
+				(*st).explicitlyHidden = initArgs.initialHidden
+				(*st).hookOpenCalls = (*st).hookOpenCalls + 1
+				(*st).hookLastUrl = initArgs.url
+				(*st).hookLastPreload = initArgs.preloadScript
+				(*st).hookTrace.Clear()
+				if initArgs.preloadScript.Len() > 0 {
+					(*st).hookTrace.Push("preload")
+				}
+				(*st).hookTrace.Push("navigate")
+				Option[String].None
+			}
+			if let .Some(msg) = hookErr {
 				if acquiredInOpen {
 					self.ReleaseStoredSingleInstance()
 				}
-				return .Err(err.GroveError.New(.InvalidInput, "webview.open", "driver is already closed"))
+				return .Err(err.GroveError.New(.InvalidInput, "webview.open", msg))
 			}
-			if (*self.state).open {
-				self.lock.Unlock()
-				if acquiredInOpen {
-					self.ReleaseStoredSingleInstance()
-				}
-				return .Err(err.GroveError.New(.InvalidInput, "webview.open", "driver window is already open"))
-			}
-			(*self.state).open = true
-			(*self.state).exitedNormally = false
-			(*self.state).explicitlyHidden = initArgs.initialHidden
-			(*self.state).hookOpenCalls = (*self.state).hookOpenCalls + 1
-			(*self.state).hookLastUrl = initArgs.url
-			(*self.state).hookLastPreload = initArgs.preloadScript
-			(*self.state).hookTrace.Clear()
-			if initArgs.preloadScript.Len() > 0 {
-				(*self.state).hookTrace.Push("preload")
-			}
-			(*self.state).hookTrace.Push("navigate")
-			self.lock.Unlock()
 			return .Ok(.())
 		}
 
@@ -389,21 +370,24 @@ def NativeWebViewDriver: webview.WebViewDriver {
 				return .Err(e)
 			}
 		}
-		self.lock.Lock()
-		if (*self.state).closed {
-			self.lock.Unlock()
+		let closedWhileOpening = self.lock.With { =>
+			if (*st).closed {
+				return true
+			}
+			(*st).open = true
+			(*st).exitedNormally = false
+			(*st).explicitlyHidden = initArgs.initialHidden
+			(*st).windowHandle = handles.window
+			(*st).webViewHandle = handles.webView
+			false
+		}
+		if closedWhileOpening {
 			PlatformCloseWindow(handles.window, handles.webView)
 			if acquiredInOpen {
 				self.ReleaseStoredSingleInstance()
 			}
 			return .Err(err.GroveError.New(.InvalidInput, "webview.open", "driver was closed while opening"))
 		}
-		(*self.state).open = true
-		(*self.state).exitedNormally = false
-		(*self.state).explicitlyHidden = initArgs.initialHidden
-		(*self.state).windowHandle = handles.window
-		(*self.state).webViewHandle = handles.webView
-		self.lock.Unlock()
 		if cfg.runEventLoop {
 			return self.RunEventLoop()
 		}
@@ -411,14 +395,16 @@ def NativeWebViewDriver: webview.WebViewDriver {
 	}
 
 	fun ReleaseStoredSingleInstance(self) {
-		self.lock.Lock()
-		let h = (*self.state).singleInstanceHandle
-		let fd = (*self.state).singleInstanceFd
-		(*self.state).singleInstanceHandle = .None
-		(*self.state).singleInstanceFd = -1
-		self.lock.Unlock()
-		if h != .None || fd >= 0 {
-			PlatformReleaseSingleInstance(h, fd)
+		let st = self.state
+		let si = self.lock.With { =>
+			let h = (*st).singleInstanceHandle
+			let fd = (*st).singleInstanceFd
+			(*st).singleInstanceHandle = .None
+			(*st).singleInstanceFd = -1
+			.(h, fd)
+		}
+		if si.0 != .None || si.1 >= 0 {
+			PlatformReleaseSingleInstance(si.0, si.1)
 		}
 	}
 
@@ -428,63 +414,64 @@ def NativeWebViewDriver: webview.WebViewDriver {
 	/// manually closed), returns `.Ok(.())` to stay compatible with `RunWith`'s post-open fallback.
 	pub fun EvalJs(self, script: String) -> Unit ! err.GroveError {
 		let escaped = try EscapeJsEvalPayload(script)
-		self.lock.Lock()
-		let closed = (*self.state).closed
-		let isOpen = (*self.state).open && !closed
-		let exitedNormally = (*self.state).exitedNormally
-		let hookEnabled = (*self.state).hookEnabled
-		let webView = (*self.state).webViewHandle
-		if hookEnabled && isOpen {
-			(*self.state).hookEvalCalls = (*self.state).hookEvalCalls + 1
-			(*self.state).hookLastEscapedScript = escaped
-			self.lock.Unlock()
+		let st = self.state
+		let snap = self.lock.With { =>
+			let closed = (*st).closed
+			let isOpen = (*st).open && !closed
+			let exitedNormally = (*st).exitedNormally
+			if (*st).hookEnabled && isOpen {
+				(*st).hookEvalCalls = (*st).hookEvalCalls + 1
+				(*st).hookLastEscapedScript = escaped
+				return .(true, closed, isOpen, exitedNormally, Option[*ffi.CVoid].None)
+			}
+			.(false, closed, isOpen, exitedNormally, (*st).webViewHandle)
+		}
+		if snap.0 {
 			return .Ok(.())
 		}
-		self.lock.Unlock()
-		if exitedNormally && !closed {
+		if snap.3 && !snap.1 {
 			return .Ok(.())
 		}
-		if !isOpen {
+		if !snap.2 {
 			return .Err(err.GroveError.New(.InvalidInput, "webview.eval_js", "driver window is not open"))
 		}
-		PlatformEvalJs(webView, script)
+		PlatformEvalJs(snap.4, script)
 	}
 
 	/// Idempotently closes the WebView window, signals the event loop to quit, and releases
 	/// any acquired single-instance lock. Safe across coroutines.
 	pub fun Close(self) {
-		var winToClose: ?*ffi.CVoid = .None
-		var viewToClose: ?*ffi.CVoid = .None
-		var siHandle: ?*ffi.CVoid = .None
-		var siFd: I32 = -1
-		var hookClose = false
-		self.lock.Lock()
-		if !(*self.state).closed {
-			(*self.state).closed = true
-			(*self.state).open = false
-			winToClose = (*self.state).windowHandle
-			viewToClose = (*self.state).webViewHandle
-			(*self.state).windowHandle = .None
-			(*self.state).webViewHandle = .None
-			siHandle = (*self.state).singleInstanceHandle
-			siFd = (*self.state).singleInstanceFd
-			(*self.state).singleInstanceHandle = .None
-			(*self.state).singleInstanceFd = -1
-			if (*self.state).hookEnabled {
-				(*self.state).hookCloseCalls = (*self.state).hookCloseCalls + 1
+		let st = self.state
+		let cleanup = self.lock.With { =>
+			if (*st).closed {
+				return .(Option[*ffi.CVoid].None, Option[*ffi.CVoid].None, Option[*ffi.CVoid].None, -1i32, false)
+			}
+			(*st).closed = true
+			(*st).open = false
+			let w = (*st).windowHandle
+			let v = (*st).webViewHandle
+			let h = (*st).singleInstanceHandle
+			let fd = (*st).singleInstanceFd
+			(*st).windowHandle = .None
+			(*st).webViewHandle = .None
+			(*st).singleInstanceHandle = .None
+			(*st).singleInstanceFd = -1
+			var hookClose = false
+			if (*st).hookEnabled {
+				(*st).hookCloseCalls = (*st).hookCloseCalls + 1
 				hookClose = true
 			}
+			.(w, v, h, fd, hookClose)
 		}
-		self.lock.Unlock()
-		if siHandle != .None || siFd >= 0 {
-			PlatformReleaseSingleInstance(siHandle, siFd)
+		if cleanup.2 != .None || cleanup.3 >= 0 {
+			PlatformReleaseSingleInstance(cleanup.2, cleanup.3)
 		}
-		if hookClose {
+		if cleanup.4 {
 			return
 		}
 		PlatformRequestEventLoopQuit()
-		if winToClose != .None || viewToClose != .None {
-			PlatformCloseWindow(winToClose, viewToClose)
+		if cleanup.0 != .None || cleanup.1 != .None {
+			PlatformCloseWindow(cleanup.0, cleanup.1)
 		}
 	}
 }
