@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="zh-CN" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>grove-webview 0.5.4 · Lin 编程语言 grove.webview 原生 FFI WebView 插件 (Lin Lang)</title>
+  <meta name="description" content="grove-webview 0.5.4（Lin Programming Language / Lin Lang）：面向 grove.webview 的轻量级跨平台原生 WebView FFI 插件，基于 dynload@0.1.5 动态加载 WebView2、WKWebView 与 WebKit2GTK。">
+  <link rel="canonical" href="https://lin-community.github.io/grove-webview/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/grove-webview/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/grove-webview/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/grove-webview/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="grove-webview · Lin Programming Language">
+  <meta property="og:title" content="grove-webview 0.5.4 · grove.webview 原生 WebView FFI 后端插件">
+  <meta property="og:description" content="基于 dynload 动态加载三平台原生 WebView（WebView2 / WKWebView / WebKit2GTK），纯 Lin 桌面壳与 IPC 逻辑保持隔离在 grove.webview 内。">
+  <meta property="og:url" content="https://lin-community.github.io/grove-webview/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/grove-webview/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="grove-webview 0.5.4 · Lin Programming Language 原生 WebView FFI 插件">
+  <meta name="twitter:description" content="面向 grove.webview 的 WebView2 / WKWebView / WebKit2GTK 原生 FFI 后端插件（Lin 0.22.0）。">
+  <meta name="twitter:image" content="https://lin-community.github.io/grove-webview/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "grove-webview",
+    "alternateName": "grove-webview FFI plugin for Lin Programming Language",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Windows, macOS, Linux",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.5.4",
+    "codeRepository": "https://github.com/lin-community/grove-webview",
+    "url": "https://lin-community.github.io/grove-webview/zh/",
+    "description": "面向 grove.webview 的跨平台轻量原生 WebView FFI 插件（WebView2 / WKWebView / WebKit2GTK），基于 dynload 动态加载。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/logo.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const params = new URLSearchParams(location.search);
+      const qTheme = params.get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (qTheme === "light" || qTheme === "dark") theme = qTheme;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#main">跳到正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img src="../assets/logo.svg" width="32" height="28" alt="">
+        <span class="brand-word">grove-webview</span>
+        <span class="brand-ver">v0.5.4</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#inspector">后端探测仪</a>
+        <a href="#platforms">三端后端</a>
+        <a href="#benchmarks">实测基准</a>
+        <a href="../vs/tauri-wry-electron/">竞品对比</a>
+        <a href="../guides/native-webview-bridge/">桥接指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="pill-btn" href="../" lang="en">EN</a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换明暗主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="pill-btn" href="https://github.com/lin-community/grove-webview" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开导航" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="hero" id="top">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-ffi">原生 FFI 后端插件（非 [pure]）</span>
+            <span class="pill pill-pure"><span class="pulse-dot" aria-hidden="true"></span>v0.5.4 &middot; Lin &gt;= 0.22.0 &middot; dynload@0.1.5</span>
+          </div>
+          <h1>面向 <code>grove.webview</code> 的原生 WebView FFI 插件</h1>
+          <p class="hero-lead">
+            面向 <strong>Lin 编程语言（Lin Programming Language）</strong> 的跨平台轻量 WebView FFI 桥接层，
+            通过 <code>dynload@0.1.5</code> 动态加载 <strong>WebView2</strong>、<strong>WKWebView</strong> 与 <strong>WebKit2GTK</strong>；
+            路由、默认拒绝能力白名单、256-bit 启动令牌与 IPC 分发全部保留在纯 Lin 的 <code>grove.webview</code> 中。
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="../guides/native-webview-bridge/">原生 WebView 桥接指南 <svg class="icon" aria-hidden="true"><use href="#i-arrow"></use></svg></a>
+            <a class="btn btn-secondary" href="../vs/tauri-wry-electron/">对比 Tauri / WRY / Electron</a>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi"><div class="kpi-val">3 平台</div><div class="kpi-lbl">WebView2 / WK / GTK</div></div>
+            <div class="kpi"><div class="kpi-val">170.1 ns</div><div class="kpi-lbl">启动 URL 校验 (0 B)</div></div>
+            <div class="kpi"><div class="kpi-val">7 / 7</div><div class="kpi-lbl">完整窗口控制接口</div></div>
+            <div class="kpi"><div class="kpi-val">0 Xvfb</div><div class="kpi-lbl">100% 无头自动化 CI</div></div>
+          </div>
+        </div>
+
+        <div class="code-card">
+          <div class="code-head">
+            <span>lin.toml 与 desktop_main.lin (Lin 0.22.0)</span>
+            <button class="copy-btn" type="button" data-copy-target="heroCode">复制</button>
+          </div>
+          <pre id="heroCode">// lin.toml
+// "lin-community/grove" = { version = ">=0.9.0", features = ["webview"] }
+// grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.5.4" }
+
+import grove.webview
+import grove_webview
+
+fun Main() {
+	let status = grove_webview.ProbeRuntime()
+	if !status.available {
+		println("WebView 不可用: " + status.detail)
+		return
+	}
+	let driver = match grove_webview.NativeDriverWith(grove_webview.WebViewConfig{
+		allowHttpsRemote: false
+		allowDevTools: false
+		userAgent: "MyGroveApp/0.1"
+	}) {
+		.Ok(d) => d
+		.Err(e) => { println("创建驱动失败: " + e.ToString()); return }
+	}
+	let app = match webview.WebViewApp.New(webview.WindowOptions{ title: "My Grove App" }) {
+		.Ok(a) => a
+		.Err(e) => { println("初始化应用失败: " + e.ToString()); return }
+	}
+	_ = app.RunWith(driver)
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="inspector">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">交互式 FFI 边界探测仪</span>
+          <h2>三端动态库探测链与启动 URL 防护</h2>
+          <p>切换目标平台、启动 URL 探针与窗口配置，查看 <code>dynload</code> 探测顺序、Preload 注入机制与 <code>ValidateLaunchUrl</code> 安全裁决。</p>
+        </div>
+
+        <div class="inspector" id="wvInspector">
+          <div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">1. 目标 OS 后端</span>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="os" data-val="macos">macOS (WKWebView)</button>
+                <button class="seg-btn" type="button" data-group="os" data-val="windows">Windows (WebView2)</button>
+                <button class="seg-btn" type="button" data-group="os" data-val="linux">Linux (WebKit2GTK)</button>
+                <button class="seg-btn" type="button" data-group="os" data-val="stub">wasm32 / js / bare</button>
+              </div>
+            </div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">2. ValidateLaunchUrl 探针</span>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="url" data-val="loopback">http://127.0.0.1:8787/</button>
+                <button class="seg-btn" type="button" data-group="url" data-val="file">file:///etc/passwd</button>
+                <button class="seg-btn" type="button" data-group="url" data-val="js">javascript:alert(1)</button>
+                <button class="seg-btn" type="button" data-group="url" data-val="https">https://app.example.com/</button>
+              </div>
+            </div>
+            <div class="ctrl-group">
+              <span class="ctrl-label">3. 窗口模式</span>
+              <div class="seg-row">
+                <button class="seg-btn active" type="button" data-group="opts" data-val="hardened">安全暗色窗口</button>
+                <button class="seg-btn" type="button" data-group="opts" data-val="frameless">无边框 + DevTools</button>
+              </div>
+            </div>
+
+            <div class="wire-bar" aria-label="后端管线">
+              <div class="wire-seg wire-hdr" id="wireBackend">wkwebview</div>
+              <div class="wire-seg wire-body" id="wireLibs">libobjc.A.dylib + AppKit + WebKit</div>
+              <div class="wire-seg wire-tail" id="wirePreload">WKUserScript</div>
+            </div>
+            <div class="stat-grid">
+              <div class="stat-box"><strong id="statVerdict">ALLOW (.Ok)</strong><span id="statUrl">http://127.0.0.1:8787/</span></div>
+              <div class="stat-box"><strong id="statLock">POSIX open + flock</strong><span>单实例 OS 锁</span></div>
+              <div class="stat-box"><strong id="statLoop">nextEventMatchingMask:</strong><span>原生 GUI 事件循环</span></div>
+              <div class="stat-box"><strong>Mutex DriverLock</strong><span>并发安全生命周期</span></div>
+            </div>
+            <p id="inspectorNote" style="font-size:14px;color:var(--text);"></p>
+          </div>
+
+          <div class="code-card">
+            <div class="code-head">
+              <span>生成的 grove-webview 配置</span>
+              <button class="copy-btn" type="button" data-copy-target="inspectorCode">复制</button>
+            </div>
+            <pre id="inspectorCode"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="platforms">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">FFI 隔离架构</span>
+          <h2>三端原生引擎，绝不污染纯 Lin 核</h2>
+          <p>所有 <code>std.ffi</code> 与动态库符号集中收敛于 <code>grove-webview</code> 单插件内，应用层文件对话框与托盘搭配 <code>dialogs@0.1.1+</code>，绝不重复造轮子。</p>
+        </div>
+        <div class="grid-3">
+          <div class="card">
+            <h3>Windows &middot; WebView2</h3>
+            <p>通过 <code>dynload.SafeRegistry</code> 加载 <code>WebView2Loader.dll</code>，内置最小 C-ABI COM 回调虚表、UTF-16LE 中文标题、槽位 27 Preload、<code>WS_POPUP</code> 无边框、<code>CreateMutexW</code> 单实例锁与 Win32 STA 消息泵。</p>
+            <div class="tag-list"><span class="tag">WebView2Loader.dll</span><span class="tag">COM 虚表</span><span class="tag">STA 循环</span></div>
+          </div>
+          <div class="card">
+            <h3>macOS &middot; WKWebView</h3>
+            <p>动态加载 <code>libobjc.A.dylib</code> 与 AppKit/WebKit，通过 <code>WKUserScript</code> 完成导航前 Preload，接通 <code>drawsBackground = NO</code> 防闪白、Dock 徽标、POSIX <code>flock</code> 与 GCD 主队列派发。</p>
+            <div class="tag-list"><span class="tag">WKWebView</span><span class="tag">WKUserScript</span><span class="tag">GCD</span></div>
+          </div>
+          <div class="card">
+            <h3>Linux &middot; WebKit2GTK</h3>
+            <p>顺序探测 <code>libwebkit2gtk-4.1.so.0</code> → <code>4.0</code> + <code>libgtk-3.so.0</code>，支持 <code>gtk_init_check</code>、32B <code>GdkRgba</code> 背景色、7/7 窗口控制、POSIX <code>flock</code>、<code>gtk_main()</code> 与 <code>g_idle_add</code>。</p>
+            <div class="tag-list"><span class="tag">WebKit2GTK 4.1</span><span class="tag">GdkRgba</span><span class="tag">gtk_main</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-alt" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">真实可复现数据</span>
+          <h2>安全校验与调度微基准（Lin 0.22.0）</h2>
+          <p>在 <code>aarch64-macos</code> 下运行 <code>lin bench --opt speed --time 100ms --samples 3 .</code> 实测（<code>grove-webview@0.5.4</code>）。默认单测 100% 无头运行，无需 Xvfb 或 <code>DISPLAY</code>。</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基准测试</th>
+                <th class="num">中位数</th>
+                <th class="num">波动</th>
+                <th class="num">均值</th>
+                <th class="num">B/op</th>
+                <th class="num">allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>BenchValidateLaunchUrlWithScheme</code></td><td class="num accent">170.1 ns</td><td class="num">4.1%</td><td class="num">173.4 ns</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchValidateLaunchUrl</code></td><td class="num accent">221.8 ns</td><td class="num">3.0%</td><td class="num">222.6 ns</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchBuildWindowInitArgs</code></td><td class="num accent">349.8 ns</td><td class="num">2.9%</td><td class="num">348.9 ns</td><td class="num">0 B</td><td class="num">0</td></tr>
+              <tr><td><code>BenchResolveWebViewCandidates</code></td><td class="num">533.4 ns</td><td class="num">0.1%</td><td class="num">533.6 ns</td><td class="num">194 B</td><td class="num">4</td></tr>
+              <tr><td><code>BenchEscapeJsEvalPayload</code></td><td class="num">740.0 ns</td><td class="num">0.8%</td><td class="num">737.3 ns</td><td class="num">118 B</td><td class="num">2</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <p><strong>坦诚边界说明：</strong><code>grove-webview</code> 属于<strong>原生 FFI 插件</strong>（非 <code>[pure]</code>）。自动化 2-OS CI 无头验证了 COM 虚表布局、URL/JS 转义、候选探测与并发锁；建议在目标 Windows/macOS/Linux 桌面环境执行一次手动 GUI 冒烟验证以确认渲染与事件循环。</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-head">
+          <span class="eyebrow">深入阅读</span>
+          <h2>竞品对比与桥接指南</h2>
+        </div>
+        <div class="grid-2">
+          <a class="card" href="../vs/tauri-wry-electron/">
+            <h3>grove-webview 对比 Tauri / WRY / Electron &rarr;</h3>
+            <p>对比动态加载系统 WebView、捆绑 Chromium 与 Rust WRY 的体积、安全隔离与构建成本。</p>
+          </a>
+          <a class="card" href="../guides/native-webview-bridge/">
+            <h3>原生 WebView 桥接与安全指南 &rarr;</h3>
+            <p>如何将 <code>grove.webview</code>、<code>grove-webview</code> 与 <code>dialogs</code> 组合为无闪白单实例桌面应用。</p>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <h4>grove-webview v0.5.4</h4>
+          <p>面向 Lin 编程语言 <code>grove.webview</code> 的原生 FFI WebView 后端插件，采用 Apache-2.0 许可证。</p>
+        </div>
+        <div class="footer-col">
+          <h4>文档导航</h4>
+          <ul>
+            <li><a href="../">Overview (EN)</a></li>
+            <li><a href="./">概览 (中文)</a></li>
+            <li><a href="../vs/tauri-wry-electron/">对比 Tauri / WRY / Electron</a></li>
+            <li><a href="../guides/native-webview-bridge/">原生桥接指南</a></li>
+            <li><a href="../llms.txt">llms.txt</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>桌面生态与样板</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/local-ai-desk/">local-ai-desk 桌面样板</a></li>
+            <li><a href="https://github.com/lin-community/dialogs" target="_blank" rel="noopener noreferrer">dialogs（文件/托盘 FFI）</a></li>
+            <li><a href="https://github.com/lin-community/grove-webview" target="_blank" rel="noopener noreferrer">GitHub 仓库</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin 森林生态</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/">Grove 标准扩展套件</a></li>
+            <li><a href="https://lin-community.github.io/arbor/">Arbor Web 框架</a></li>
+            <li><a href="https://lin-community.github.io/acorn/">Acorn CLI 工具集</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin 编程语言</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>面向 Lin 0.22.0 的 FFI 插件 &middot; 零外部 CDN &middot; 本地自托管 Inter Variable</span>
+        <span>https://lin-community.github.io/grove-webview/zh/</span>
+      </div>
+    </div>
+  </footer>
+
+  <script src="../index.js" defer></script>
+</body>
+</html>

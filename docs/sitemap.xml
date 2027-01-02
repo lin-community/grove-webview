@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://lin-community.github.io/grove-webview/</loc>
+    <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/grove-webview/zh/</loc>
+    <priority>0.95</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/grove-webview/vs/tauri-wry-electron/</loc>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/grove-webview/guides/native-webview-bridge/</loc>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/grove-webview/llms.txt</loc>
+    <priority>0.8</priority>
+  </url>
+</urlset>

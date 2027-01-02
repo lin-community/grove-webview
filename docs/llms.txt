@@ -1,0 +1,45 @@
+# grove-webview 0.5.4 — Native FFI WebView Backend Plugin for grove.webview (Lin Programming Language)
+
+> Thin cross-platform native OS WebView **FFI plugin** (NOT `[pure]`) for `grove.webview`, built on `dynload >= 0.1.5`, `core.alloc`, and `std.ffi` for Lin `>= 0.22.0`.
+> All pure-Lin desktop shell logic (routing, fail-closed capability allowlists, 256-bit launch-token security, IPC dispatch, and headless mock testing) stays inside `grove.webview`.
+> Website: https://lin-community.github.io/grove-webview/
+> Repository: https://github.com/lin-community/grove-webview
+> License: Apache-2.0
+> Lin Requirement: >=0.22.0
+
+## Install
+
+```toml
+[dependencies]
+"lin-community/grove" = { version = ">=0.9.0", features = ["webview"] }
+grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.5.4" }
+```
+
+## Platform Backends (Dynamic Loading via `dynload@0.1.5`)
+
+- **Windows (`webview2`)**: `WebView2Loader.dll` via `dynload.SafeRegistry`, C-ABI COM completion-handler vtable (`IUnknown` + `ICoreWebView2*`), UTF-16LE `LPCWSTR`, `AddScriptToExecuteOnDocumentCreated` preload, `put_DefaultBackgroundColor`, `WS_POPUP` frameless, 7/7 window controls, `CreateMutexW` single-instance lock, Win32 STA event loop.
+- **macOS (`wkwebview`)**: `libobjc.A.dylib` + `AppKit.framework` / `WebKit.framework` (`NSApplication` + `NSWindow` + `WKWebView`), `WKUserScript` (`AtDocumentStart`, `forMainFrameOnly: true`) preload, `allowDevTools`, `NSWindowStyleMaskBorderless`, `backgroundColorHex`, `nextEventMatchingMask:` loop, Dock `setBadgeLabel:`, POSIX `open` + `flock` single-instance lock, GCD main-thread dispatch, deterministic `stopLoading -> setContentView:nil -> orderOut -> close -> release`.
+- **Linux (`webkit2gtk`)**: `libwebkit2gtk-4.1.so.0` -> `libwebkit2gtk-4.0.so.0` + `libgtk-3.so.0`, `gtk_init_check`, `webkit_user_script_new` preload, `gtk_window_set_decorated(0)`, 32-byte `GdkRgba` background color, 7/7 window controls, POSIX `open` + `flock` single-instance lock, `gtk_main()` + `g_idle_add`.
+- **wasm32 / js / bare (`unsupported`)**: compiles cleanly via `backend_stub.lin` returning `available: false` / `GroveErrorKind.Unsupported`.
+
+## Security Invariants & Public APIs
+
+- `ValidateLaunchUrl` / `ValidateLaunchUrlWithScheme`: default (`allowHttpsRemote: false`) permits only loopback HTTP with explicit port (`1..65535`); rejects `file://`, `javascript:`, `data:`, `vbscript:`, userinfo `@`, `%`/`\` authority confusion, CRLF/whitespace/NUL, and URLs > `MAX_URL_BYTES` (`8192`).
+- `EscapeJsEvalPayload`: rejects NUL / oversized scripts; escapes `\`, `"`, `'`, `\r`, `\n`, `\t`, `</`, U+2028/U+2029, and control bytes (0-alloc fast path when clean).
+- `NativeWebViewDriver`: implements `grove.webview.WebViewDriver` (`Open`, `EvalJs`, `Close`) + all 7/7 `WindowController` ops (`Show`, `Hide`, `SetTitle`, `Resize`, `Minimize`, `Maximize`, `SetFullscreen`), `RunEventLoop`, `AcquireSingleInstance`, `SetTrayBadge`.
+- Paired with `lin-community/dialogs >= 0.1.1` for native file dialogs, notifications, and system trays (never duplicated here).
+
+## Measured Performance (`Lin 0.22.0`, `--opt speed`, `aarch64-macos`)
+
+- `BenchValidateLaunchUrlWithScheme`: `170.1 ns` (`0 B/op`, `0 allocs/op`)
+- `BenchValidateLaunchUrl`: `221.8 ns` (`0 B/op`, `0 allocs/op`)
+- `BenchBuildWindowInitArgs`: `349.8 ns` (`0 B/op`, `0 allocs/op`)
+- `BenchResolveWebViewCandidates`: `533.4 ns` (`194 B/op`, `4 allocs/op`)
+- `BenchEscapeJsEvalPayload`: `740.0 ns` (`118 B/op`, `2 allocs/op`)
+
+## Pages
+
+- Home (EN): https://lin-community.github.io/grove-webview/
+- Home (ZH): https://lin-community.github.io/grove-webview/zh/
+- Comparison: https://lin-community.github.io/grove-webview/vs/tauri-wry-electron/
+- Guide: https://lin-community.github.io/grove-webview/guides/native-webview-bridge/

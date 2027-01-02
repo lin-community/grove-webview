@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Native WebView Bridge Guide · grove-webview for Lin Programming Language</title>
+  <meta name="description" content="Practical guide to wiring grove.webview + grove-webview 0.5.4 + dialogs in the Lin Programming Language: runtime probing, single-instance locking, dark backgroundColorHex, preload scripts, and fail-closed launch URLs.">
+  <link rel="canonical" href="https://lin-community.github.io/grove-webview/guides/native-webview-bridge/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/grove-webview/guides/native-webview-bridge/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/grove-webview/guides/native-webview-bridge/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="grove-webview · Lin Programming Language">
+  <meta property="og:title" content="Native WebView Bridge Guide — grove-webview 0.5.4">
+  <meta property="og:description" content="Connect grove.webview to WebView2, WKWebView, and WebKit2GTK using grove-webview 0.5.4 in Lin 0.22.0.">
+  <meta property="og:url" content="https://lin-community.github.io/grove-webview/guides/native-webview-bridge/">
+  <meta property="og:image" content="https://lin-community.github.io/grove-webview/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Native WebView Bridge Guide · grove-webview (Lin Lang)">
+  <meta name="twitter:description" content="Build cross-platform Lin desktop apps with grove.webview, grove-webview 0.5.4, and dialogs.">
+  <meta name="twitter:image" content="https://lin-community.github.io/grove-webview/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Native WebView Bridge Guide for grove-webview 0.5.4",
+    "description": "Step-by-step guide for combining grove.webview, grove-webview 0.5.4, and dialogs in the Lin Programming Language.",
+    "url": "https://lin-community.github.io/grove-webview/guides/native-webview-bridge/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "grove-webview",
+      "softwareVersion": "0.5.4",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/grove-webview",
+      "url": "https://lin-community.github.io/grove-webview/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img src="../../assets/logo.svg" width="32" height="28" alt="">
+        <span class="brand-word">grove-webview</span>
+        <span class="brand-ver">v0.5.4</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/tauri-wry-electron/">Compare</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="crumb">
+          <a href="../../">grove-webview</a><span>/</span><span>Guides</span><span>/</span><span>Native WebView Bridge</span>
+        </div>
+        <h1>Native WebView Bridge &amp; Security Guide</h1>
+        <p class="subpage-lead">
+          Wire a pure-Lin <code>grove.webview</code> application to native OS WebView runtimes with <strong>grove-webview 0.5.4</strong>
+          while keeping business logic testable in 100% headless CI.
+        </p>
+
+        <h2>1. Split Pure App Core vs Thin FFI Entrypoint</h2>
+        <p>
+          Keep all IPC handlers, capability checks, and UI asset serving inside your pure-Lin library backed by <code>grove.webview</code>.
+          Only your thin desktop entrypoint (for example <code>cmd/desktop/main.lin</code>, as used in
+          <a href="https://lin-community.github.io/local-ai-desk/" style="color:var(--brand);font-weight:600;">local-ai-desk</a>)
+          imports <code>grove_webview</code>.
+        </p>
+        <div class="code-card">
+          <div class="code-head">
+            <span>lin.toml</span>
+            <button class="copy-btn" type="button" data-copy-target="guideCode1">Copy</button>
+          </div>
+          <pre id="guideCode1">[dependencies]
+"lin-community/grove" = { version = ">=0.9.0", features = ["webview"] }
+grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.5.4" }
+dialogs = { pkg = "lin-community/dialogs", version = ">=0.1.1" }</pre>
+        </div>
+
+        <h2>2. Probe Runtime, Prevent Dark-Mode White Flash &amp; Enforce Single Instance</h2>
+        <p>
+          Set <code>backgroundColorHex</code> (parsed via pure-Lin <code>ParseHexColorRgba</code>) and <code>singleInstance: true</code> + <code>appId</code>
+          before opening the window. On conflict, <code>AcquireSingleInstance</code> returns <code>GroveErrorKind.LimitExceeded</code> and releases automatically on <code>Close()</code>.
+        </p>
+        <div class="code-card">
+          <div class="code-head">
+            <span>cmd/desktop/main.lin</span>
+            <button class="copy-btn" type="button" data-copy-target="guideCode2">Copy</button>
+          </div>
+          <pre id="guideCode2">import grove.webview
+import grove_webview
+
+pub fun LaunchDesktop() -> I64 {
+	let cfg = grove_webview.WebViewConfig{
+		allowHttpsRemote: false
+		allowDevTools: false
+		frameless: false
+		singleInstance: true
+		appId: "dev.lin.desktop.app"
+		backgroundColorHex: "#061015"
+		userAgent: "LinDesktop/0.5"
+	}
+	let status = grove_webview.ProbeRuntimeWith(cfg)
+	if !status.available {
+		println("WebView runtime unavailable: " + status.detail)
+		return 1
+	}
+	let driver = match grove_webview.NativeDriverWith(cfg) {
+		.Ok(d) => d
+		.Err(e) => { println(e.ToString()); return 1 }
+	}
+	let app = match webview.WebViewApp.New(webview.WindowOptions{ title: "Lin Desktop" }) {
+		.Ok(a) => a
+		.Err(e) => { println(e.ToString()); return 1 }
+	}
+	match app.RunWith(driver) {
+		.Ok(_) => 0
+		.Err(e) => { println(e.ToString()); 1 }
+	}
+}</pre>
+        </div>
+
+        <h2>3. Security Invariants Enforced Automatically</h2>
+        <ul>
+          <li><strong>Fail-Closed Launch URLs</strong>: <code>ValidateLaunchUrl</code> permits only loopback HTTP with an explicit port (<code>1..65535</code>) by default; <code>file://</code>, <code>javascript:</code>, <code>data:</code>, <code>vbscript:</code>, userinfo <code>@</code>, CRLF, NUL, and URLs &gt; 8,192 bytes are rejected before any OS call.</li>
+          <li><strong>Safe JS Evaluation</strong>: <code>EscapeJsEvalPayload</code> rejects embedded NUL bytes and escapes quotes, backslashes, <code>&lt;/</code>, U+2028/U+2029, and control bytes.</li>
+          <li><strong>Library Resolution Order</strong>: explicit <code>WebViewConfig.explicitLibraryPath</code> &rarr; <code>GROVE_WEBVIEW_LIB</code> env var &rarr; deduplicated OS defaults.</li>
+          <li><strong>Zero Dialog Duplication</strong>: pair with <code>lin-community/dialogs</code> gated by <code>Capability.Dialogs</code> for native file pickers, alerts, and trays.</li>
+        </ul>
+
+        <div class="callout">
+          <p>Read next: <a href="../../vs/tauri-wry-electron/" style="color:var(--brand);font-weight:700;">grove-webview vs Tauri / WRY vs Electron &rarr;</a> or <a href="../../" style="color:var(--brand);font-weight:700;">Back to grove-webview Home</a>.</p>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>grove-webview v0.5.4 &middot; Native FFI Plugin for Lin Programming Language &middot; Apache-2.0</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="https://lin-community.github.io/grove/">Grove</a> &middot; <a href="https://lin-community.github.io/arbor/">Arbor</a> &middot; <a href="https://lin-community.github.io/acorn/">Acorn</a></span>
+      </div>
+    </div>
+  </footer>
+  <script src="../../index.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>grove-webview vs Tauri / WRY vs Electron · Lin Programming Language Desktop Bridge</title>
+  <meta name="description" content="Honest comparison of grove-webview 0.5.4 (Lin Programming Language native WebView FFI plugin for grove.webview) vs Tauri/WRY and Electron across runtime loading, security isolation, and OS backends.">
+  <link rel="canonical" href="https://lin-community.github.io/grove-webview/vs/tauri-wry-electron/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/grove-webview/vs/tauri-wry-electron/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/grove-webview/vs/tauri-wry-electron/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="grove-webview · Lin Programming Language">
+  <meta property="og:title" content="grove-webview vs Tauri / WRY vs Electron — Lin Lang Desktop Shell">
+  <meta property="og:description" content="Compare grove-webview 0.5.4 (native FFI backend for grove.webview) against Tauri/WRY and Electron.">
+  <meta property="og:url" content="https://lin-community.github.io/grove-webview/vs/tauri-wry-electron/">
+  <meta property="og:image" content="https://lin-community.github.io/grove-webview/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="grove-webview vs Tauri / WRY vs Electron · Lin Lang">
+  <meta name="twitter:description" content="Honest technical comparison of grove-webview 0.5.4 (Lin Programming Language) with Tauri/WRY and Electron.">
+  <meta name="twitter:image" content="https://lin-community.github.io/grove-webview/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "grove-webview vs Tauri / WRY vs Electron",
+    "description": "Technical comparison of grove-webview 0.5.4 (native FFI WebView backend for grove.webview in the Lin Programming Language) against Tauri/WRY and Electron.",
+    "url": "https://lin-community.github.io/grove-webview/vs/tauri-wry-electron/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "grove-webview",
+      "softwareVersion": "0.5.4",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/grove-webview",
+      "url": "https://lin-community.github.io/grove-webview/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/logo.svg">
+  <link rel="preload" href="../../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+  </svg>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img src="../../assets/logo.svg" width="32" height="28" alt="">
+        <span class="brand-word">grove-webview</span>
+        <span class="brand-ver">v0.5.4</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/native-webview-bridge/">Bridge Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle color theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="crumb">
+          <a href="../../">grove-webview</a><span>/</span><span>Comparison</span>
+        </div>
+        <h1>grove-webview vs Tauri / WRY vs Electron</h1>
+        <p class="subpage-lead">
+          <strong>grove-webview 0.5.4</strong> is intentionally a <em>thin native FFI plugin</em> for <code>grove.webview</code> in the
+          <strong>Lin Programming Language</strong>: it uses the OS&apos;s own WebView runtime loaded dynamically via <code>dynload@0.1.5</code>,
+          while keeping capability allowlists, IPC routing, and headless unit testing 100% pure Lin inside Grove.
+        </p>
+
+        <h2>Architecture Comparison</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>grove-webview 0.5.4 + grove.webview</th>
+                <th>Tauri / WRY (Rust)</th>
+                <th>Electron (Node + Chromium)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Rendering Engine</strong></td>
+                <td>OS native WebView (WebView2 / WKWebView / WebKit2GTK) loaded dynamically via <code>dynload</code></td>
+                <td>OS native WebView (WebView2 / WKWebView / WebKit2GTK) linked via Rust FFI crates</td>
+                <td>Bundled Chromium + Node.js runtime per application</td>
+              </tr>
+              <tr>
+                <td><strong>Pure vs FFI Boundary</strong></td>
+                <td>Strict split: pure-Lin <code>grove.webview</code> shell + thin FFI plugin <code>grove-webview</code> (graceful stub on wasm/js/bare)</td>
+                <td>Rust crates linking platform SDKs (Win32/ObjC/GTK)</td>
+                <td>C++ Chromium / V8 / native Node addons</td>
+              </tr>
+              <tr>
+                <td><strong>Headless CI Testing</strong></td>
+                <td>100% headless across OSes (0 Xvfb, 0 <code>DISPLAY</code>, mock driver in <code>grove.webview</code>)</td>
+                <td>Requires platform WebView/GTK headers; GUI tests typically need Xvfb</td>
+                <td>Headless Chromium / Playwright / Xvfb</td>
+              </tr>
+              <tr>
+                <td><strong>Security Defaults</strong></td>
+                <td><code>ValidateLaunchUrl</code> loopback-only explicit port default, 256-bit launch token in <code>grove.webview</code>, fail-closed capabilities</td>
+                <td>ACL capability files + custom protocol isolation</td>
+                <td>Context isolation &amp; preload sandboxing (configured per app)</td>
+              </tr>
+              <tr>
+                <td><strong>Dialogs &amp; Tray</strong></td>
+                <td>Decoupled in <code>lin-community/dialogs</code> (<code>Capability.Dialogs</code>)</td>
+                <td>Official Tauri plugins (<code>plugin-dialog</code>, tray)</td>
+                <td>Built-in <code>dialog</code> and <code>Tray</code> modules</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>Honest Limitations to Weigh</h2>
+        <ul>
+          <li><strong>Browser Engine Consistency</strong>: Like Tauri/WRY, <code>grove-webview</code> delegates rendering to each OS&apos;s WebView engine (WebView2 on Windows, WKWebView on macOS, WebKit2GTK on Linux), whereas Electron guarantees identical Chromium behavior across all three OSes at the cost of bundling Chromium.</li>
+          <li><strong>Native Runtime Availability</strong>: Missing OS WebView libraries return <code>available: false</code> / <code>GroveErrorKind.Unsupported</code> cleanly instead of bundling a fallback browser.</li>
+          <li><strong>Interactive Desktop Smoke Verification</strong>: Automated CI validates COM vtable ABI, URL/JS escaping, and locks headlessly; shipping desktop apps should still run a manual GUI smoke check on Windows, macOS, and Linux desktops.</li>
+        </ul>
+
+        <div class="callout">
+          <p>Next step: follow the <a href="../../guides/native-webview-bridge/" style="color:var(--brand);font-weight:700;">Native WebView Bridge Guide &rarr;</a> or return to <a href="../../" style="color:var(--brand);font-weight:700;">grove-webview Overview</a>.</p>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom">
+        <span>grove-webview v0.5.4 &middot; Native FFI Plugin for Lin Programming Language &middot; Apache-2.0</span>
+        <span><a href="../../">Home</a> &middot; <a href="../../zh/">中文</a> &middot; <a href="https://lin-community.github.io/grove/">Grove</a> &middot; <a href="https://lin-community.github.io/arbor/">Arbor</a> &middot; <a href="https://lin-community.github.io/acorn/">Acorn</a></span>
+      </div>
+    </div>
+  </footer>
+  <script src="../../index.js" defer></script>
+</body>
+</html>
